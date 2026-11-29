@@ -1,0 +1,4565 @@
+COMMON PITFALL
+Holding the replica state mutex across network I/O. If a leader keeps its Mutex<Replica> locked while awaiting
+gRPC AppendReply responses, a single partitioned or slow follower stalls every read, every write, and every health
+check on the leader until the RPC timeout fires. Releasing the lock before network dispatch and re-acquiring it to
+merge replies ensures that 2 of 3 healthy replicas proceed at full speed regardless of the third replicaʼs state.
+B. Oki and B. Liskov, “Viewstamped Replication: A New Primary Copy Method to Support Highly-Available Distributed
+Systems”, PODC 1988.
+D. Ongaro and J. Ousterhout, “In Search of an Understandable Consensus Algorithm”, USENIX ATC 2014.
+R. van Renesse and F. Schneider, “Chain Replication for Supporting High Throughput and Availability”, OSDI 2004.
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+Summary
+A shard leader streams missing WAL suffixes via Append RPCs tagged with term , previous_sequence , and
+committed_sequence .
+A follower appends only when request.term >= local.term and request.previous_sequence == local.last_sequence ,
+reporting its own last_sequence unconditionally on every reply so restarted, empty, or lagging followers realign in one
+round trip.
+The leader computes the committed watermark via majority_sequence (the median of all replica log frontiers sorted
+descending) and applies only committed records to the in-memory BTreeMap .
+Deterministic fault simulation ( replsim ) verified invariants 0 and 1 across all 4,096 combinations of dropped requests
+and dropped replies over three writes.
+An error returned during quorum loss ( 503 ) signifies an indeterminate write whose local WAL record can still commit
+later upon quorum restoration.
+Releasing the replica mutex before awaiting gRPC replies prevents a partitioned follower from stalling the surviving
+majority.
+Live three-node experiments confirmed zero write interruption on single-follower crash, PC/EC refusal on quorum
+loss, zero loss of 228 acknowledged writes upon permanent leader disk destruction, and immediate 421 fencing of a
+returning term 1 leader.
+
+Chapter 4: Raft Leader Election and Fencing (LLD)
+04
+Leader Election
+RAFT CONSENSUS
+MONOTONIC TERM FENCING
+term(T+1) fences stale term(T)
+TERM 3
+TERM 4
+TERM 5
+TERM FENCE
+QUORUM ELECTED
+In Chapter 3, an operator appointed each shardʼs leader manually, and when a leader failed the shard rejected every write
+until someone inspected follower health endpoints and promoted a survivor by hand. Meeting a 99.95% availability target
+permits at most 21.6 minutes of unavailability per 30-day month. No manual incident-response workflow can stay within
+that budget across dozens of shards. The replicas of a shard must elect their own leader automatically.
+Stated concisely, automated failover sounds modest; in practice, it is the hardest algorithmic problem in this book. The
+members of a shard must converge on a single leader even though they communicate solely over an asynchronous
+network that drops and delays messages, any replica may crash and restart with only its persisted disk state, and no
+replica can distinguish a crashed peer from a slow or partitioned peer. Two members must never lead the same term
+concurrently, because split leadership would allow divergent writes. Moreover, every elected leader must already hold
+every write acknowledged in earlier terms so that new writes never overwrite durable client state. Reaching agreement
+under these fault assumptions is the problem of distributed consensus.
+In this chapter, I implement the Raft consensus algorithm (Ongaro and Ousterhout, 2014) in Rust, extending the
+replication engine of Chapter 3 with persistent voting, term-tagged log matching, uncommitted suffix truncation, and
+current-term commit rules. We first build raft as a pure, clock-free, network-free state-machine library so we can drive
+deterministic fault injection in raftsim across 200 randomized runs of 600 steps and validate the simulator itself by
+disabling safety rules one by one. We then wrap raft in the networked server kvraft over gRPC and HTTP, and
+measure real failover pause duration under continuous write load ( probe ) when killing an active leader with SIGKILL .
+I N TH I S C H A P TE R , WE C OVE R
+the three Raft server roles ( Follower , Candidate , Leader ) and monotonic term transitions
+volatile versus durable state ( kv.log plus atomic state persistence for term and voted_for )
+deterministic per-term election timeouts and the three-part Raft voting rule
+zero-schema-change term markers that encode record terms inside the Chapter 2 WAL and commit inherited
+logs
+Raft Log Matching ( previous_term ), suffix conflict resolution, and safe truncation of uncommitted records
+the current-term commit rule and why counting replicas on earlier-term records is unsafe
+deterministic randomized simulation ( raftsim ) plus fault-injection mutation testing of the simulator itself
+kvraft : driving the pure Member state machine from a 100 ms clock task and asynchronous gRPC dispatch
+empirical failover measurement ( probe ): recovering from leader SIGKILL in 1.05 s with zero lost writes
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+4.1 Server Roles, Terms, and Consensus Invariants
+Every replica in a Raft shard runs identical code with symmetric startup arguments; no host is statically designated as
+leader. At any instant, each member occupies one of three roles: Follower (passive responder granting votes and
+appending leader batches), Candidate (transient state requesting majority votes after an election timeout), or Leader
+(sole writer replicating logs and broadcasting heartbeats). Figure 4-1 maps the complete server role state machine and its
+monotonic term transitions.
+Figure 4-1. Raft Server Role State Machine and Term Transitions.
+Node Boot
+currentTerm = 0
+Follower
+Passive RPC responder
+Grants at most 1 vote/term
+Heartbeat resets timer
+Default safe role
+Candidate
+Increments currentTerm
+Votes for self immediately
+Broadcasts RequestVote
+Transient election role
+Leader
+Accepts client writes
+Replicates AppendEntries
+Sends periodic heartbeats
+Unique per Raft term
+1
+Election timeout / term++
+2
+Split vote: timeout / term++
+3
+Wins majority votes
+4
+Valid leader or higher term
+5
+Discovers higher term (term' > currentTerm) -> step down
+6
+Every Raft server begins as a Follower (1) and transitions to Candidate (2) only when an
+election timeout elapses; split votes retry in a new term (3) until a majority elects a Leader (4).
+Discovering a valid leader or strictly higher term forces a Candidate (5) or Leader
+(6) to step down immediately, preserving the single-leader-per-term invariant.
+Figure 4-1 Raft server role state machine and monotonic term transitions.
+Logical time advances in discrete, strictly increasing terms starting at 1 . Each term opens with an election; if a candidate
+secures votes from a majority of members, it leads for the remainder of that term. If votes split without a majority, the
+term ends with no leader and a new election starts in the next term. Building on the four replication invariants of Chapter
+3, we enforce three consensus safety invariants:
+NO. CONSENSUS INVARIANT PROOF MECHANISM
+0 Election Safety: At most one member leads any
+given term.
+Each member persists at most one vote per term; any two majorities
+intersect in at least one member, preventing two candidates from both
+winning a majority.
+1 Leader Completeness: Every elected leader
+holds every record acknowledged in any earlier
+term.
+Enforced by the log-completeness voting predicate ((last_term,
+last_sequence) comparison) combined with quorum intersection.
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+gRPC
+proto/store.proto
+proto/store.proto
+NO. CONSENSUS INVARIANT PROOF MECHANISM
+2 Log Safety: A member truncates a log entry
+only if that entry was never committed.
+Guaranteed by Leader Completeness together with an explicit runtime
+guard in Member::truncate against index <= committed.
+4.2Protocol Extension: RequestVote and previous_term
+Automated election adds one new gRPC service ( Election::RequestVote ) and extends the existing AppendRequest
+message from Chapter 3 with two backward-compatible fields ( previous_term as field 6 and leader as field 7 ). Listing
+4.1 defines the Election service in proto/store.proto , and Listing 4.2 presents the evolved Replication service
+carrying fields 6 and 7 without renumbering any existing fields.
+Listing 4.1 Election service definition in proto/store.proto .
+Listing 4.2 Backward-compatible evolution of Replication in proto/store.proto .
+// Sent by a candidate to every other member of the shard.
+service Election {
+rpc RequestVote(VoteRequest) returns (VoteResponse);
+}
+message VoteRequest {
+uint64 term = 1;
+uint32 candidate = 2;
+// The end of the candidate's log, and the term of its last record.
+uint64 last_sequence = 3;
+uint64 last_term = 4;
+}
+message VoteResponse {
+uint64 term = 1;
+bool granted = 2;
+}
+// Sent by the leader of a shard to each follower.
+service Replication {
+// Appends records to the follower's log. A call with no records is a
+// heartbeat: it tells the follower that the leader is alive.
+rpc Append(AppendRequest) returns (AppendResponse);
+}
+message AppendRequest {
+// The shard, named by the last position it owns.
+fixed64 shard = 1;
+// The term of the sender. A follower rejects a leader of an older term.
+uint64 term = 2;
+// The sequence of the record that precedes `records` in the leader's log.
+uint64 previous_sequence = 3;
+repeated Record records = 4;
+// Every record up to this sequence is on a majority of the replicas.
+uint64 committed_sequence = 5;
+// Added for leader election. The term of the record at previous_sequence,
+// and the id of the sender.
+uint64 previous_term = 6;
+uint32 leader = 7;
+}
+message AppendResponse {
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+raft/src/lib.rs
+Following the pure-library pattern of Chapter 3, raft/src/lib.rs defines transport-independent domain message types.
+Listing 4.3 declares the kv and filesystem imports of raft/src/lib.rs , and Listing 4.4 specifies the addressed Envelope
+and Message enum covering Append , Appended , RequestVote , and Voted .
+Listing 4.3 Imports of raft/src/lib.rs .
+Listing 4.4 Transport-independent consensus messages in raft/src/lib.rs .
+uint64 term = 1;
+// False when the follower's log does not end at `previous_sequence`.
+bool appended = 2;
+// The sequence of the last record in the follower's log.
+uint64 last_sequence = 3;
+}
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use kv::{Change, Condition, Entry, Log, Record, StoreError, apply, check};
+pub type NodeId = u32;
+/// Sent by a leader to a follower.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendRequest {
+pub term: u64,
+pub leader: NodeId,
+/// The sequence of the record that precedes `records`, and its term.
+pub previous_sequence: u64,
+pub previous_term: u64,
+pub records: Vec<Record>,
+pub committed_sequence: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendAnswer {
+pub term: u64,
+pub from: NodeId,
+pub appended: bool,
+/// When appended: the last sequence that is known to match the leader's
+/// log. When refused: the sequence the leader should continue from.
+pub last_sequence: u64,
+}
+/// Sent by a candidate to every other member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoteRequest {
+pub term: u64,
+pub candidate: NodeId,
+/// The end of the candidate's log, and the term of its last record.
+pub last_sequence: u64,
+pub last_term: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoteAnswer {
+pub term: u64,
+pub from: NodeId,
+pub granted: bool,
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+4.3Persistent Versus Volatile Member State
+Correct crash recovery in Raft depends on strictly separating state that must survive restarts on disk from volatile state
+rebuilt in memory. Listing 4.5 defines Role , the deterministic election_timeout function, per-follower Progress tracking
+( next , matched , last_heard ), and the Member struct.
+Listing 4.5 Roles, election timeout computation, and Member state in raft/src/lib.rs .
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+Append(AppendRequest),
+Appended(AppendAnswer),
+Vote(VoteRequest),
+Voted(VoteAnswer),
+}
+/// A message and the member it is addressed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outgoing {
+pub to: NodeId,
+pub message: Message,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+Follower,
+Candidate,
+Leader,
+}
+/// The ticks a follower waits for a leader before it stands for election:
+/// 10 to 19, different for each member and each term, so that 2 members
+/// seldom stand at the same moment. A tick is 100 ms in the node.
+fn election_timeout(id: NodeId, term: u64) -> u64 {
+10 + (u64::from(id) * 7 + term * 3) % 10
+}
+/// What the leader knows about one follower.
+#[derive(Debug, Clone, Copy, Default)]
+struct Progress {
+/// The sequence after which the next message to the follower begins.
+next: u64,
+/// The last sequence the follower has confirmed to match.
+matched: u64,
+/// The tick at which the follower last answered.
+heard: u64,
+}
+pub struct Member {
+id: NodeId,
+peers: Vec<NodeId>,
+directory: PathBuf,
+sync: bool,
+log: Log,
+/// Every record of the log. Record `n` is at index `n - 1`.
+records: Vec<Record>,
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+Figure 4-2 partitions Member fields into on-disk durable files ( kv.log and state ) versus volatile runtime memory rebuilt
+after every restart.
+Figure 4-2. Durable On-Disk Files vs. Volatile In-Memory State of a Raft Member.
+Durable On-Disk State
+Persisted via fsync() before sending any RPC reply
+kv.log
+WAL records + term markers
+Truncated on divergent tails
+state (meta file)
+current_term: u64
+voted_for: Option<NodeId>
+Volatile In-Memory State (RAM)
+Reconstructed from disk on boot; lost on crash
+records
+Vec<Record>
+terms
+Vec<u64>
+entries
+BTreeMap
+committed
+u64 (0 on boot)
+role
+Follower on boot
+leader
+Option<NodeId>
+Boot
+replay
+Invariant: current_term and voted_for must hit disk before granting a vote, preventing split-brain after a crash.
+Only two files live on disk: kv.log for replicated records and state for the monotonic term and vote.
+All six in-memory fields (records, terms, entries, committed, role, leader) are rebuilt safely on restart.
+Figure 4-2 Durable on-disk files versus volatile in-memory state inside a Raft member.
+/// The term in which each record was written.
+terms: Vec<u64>,
+entries: BTreeMap<String, Entry>,
+committed: u64,
+/// The current term, and the member this one voted for in it. Both are
+/// stored on disk before any answer that depends on them is sent.
+term: u64,
+voted_for: Option<NodeId>,
+role: Role,
+/// The leader of the current term, when this member knows it.
+leader: Option<NodeId>,
+votes: usize,
+progress: BTreeMap<NodeId, Progress>,
+/// Ticks since the member started, and the tick of the last message
+/// from a leader or the last vote granted.
+now: u64,
+quiet_since: u64,
+/// The records this member has removed from its log because they
+/// differed from a leader's.
+discarded: u64,
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+WAL
+raft/src/lib.rs
+STATE
+CATEGORY STRUCT FIELDS
+PERSISTED ON
+DISK SAFETY JUSTIFICATION
+Replicated
+WAL
+log, records, terms Yes (kv.log) Stores all durable mutations and term markers.
+Election
+metadata
+term, voted_for Yes (state) Forgetting a vote across a crash would allow a member to vote
+twice in the same term, violating Election Safety (invariant 0).
+Volatile state role, leader, committed,
+entries, progress
+No Rebuilt safely from kv.log and live peer messages after restart.
+Persisting term and voted_for before transmitting any RequestVote or Voted reply is non-negotiable: a vote is a
+durable promise, not an ephemeral event. Listing 4.6 implements Member::open , loading kv.log , reconstructing per-
+record terms from embedded markers, reading state , and resetting volatile fields ( role = Follower , committed = 0 ,
+entries = empty ).
+Listing 4.6 Recovering durable and election state in raft/src/lib.rs .
+impl Member {
+/// Opens the member in `directory`. It starts as a follower, with
+/// nothing applied, in the term it had reached before it stopped.
+pub fn open(
+directory: &Path,
+id: NodeId,
+peers: Vec<NodeId>,
+sync: bool,
+) -> io::Result<Member> {
+let (log, recovery) = Log::open(directory, sync)?;
+let (term, voted_for) = read_state(directory)?;
+let terms = terms_of(&recovery.records, 0);
+Ok(Member {
+id,
+peers,
+directory: directory.to_owned(),
+sync,
+log,
+records: recovery.records,
+terms,
+entries: BTreeMap::new(),
+committed: 0,
+term,
+voted_for,
+role: Role::Follower,
+leader: None,
+votes: 0,
+progress: BTreeMap::new(),
+now: 0,
+quiet_since: 0,
+discarded: 0,
+})
+}
+pub fn id(&self) -> NodeId {
+self.id
+}
+pub fn role(&self) -> Role {
+self.role
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+To guarantee that a crash mid-write never leaves state half-written, Listing 4.7 persists (term, voted_for) via atomic
+write-sync-rename ( state.tmp synced and renamed onto state , followed by parent-directory synchronization). On
+POSIX filesystems, intra-directory rename is atomic, ensuring startup always reads either the prior state or the complete
+new state.
+Listing 4.7 Atomic write-and-rename persistence for term and voted_for in raft/src/lib.rs .
+pub fn term(&self) -> u64 {
+self.term
+}
+pub fn leader(&self) -> Option<NodeId> {
+self.leader
+}
+pub fn last_sequence(&self) -> u64 {
+self.records.len() as u64
+}
+pub fn committed(&self) -> u64 {
+self.committed
+}
+pub fn records(&self) -> &[Record] {
+&self.records
+}
+pub fn discarded(&self) -> u64 {
+self.discarded
+}
+fn last_term(&self) -> u64 {
+self.terms
+.last()
+.copied()
+.unwrap_or(0)
+}
+/// The term of record `sequence`, or 0 for the position before the log.
+fn term_at(&self, sequence: u64) -> u64 {
+if sequence == 0 {
+0
+} else {
+self.terms[sequence as usize - 1]
+}
+}
+fn majority(&self) -> usize {
+let members = self.peers.len() + 1;
+members / 2 + 1
+}
+}
+const STATE_FILE: &str = "state";
+/// Reads the term and the vote. A member that has no state file has not
+/// voted and is in term 0.
+fn read_state(directory: &Path) -> io::Result<(u64, Option<NodeId>)> {
+let text = match fs::read_to_string(directory.join(STATE_FILE)) {
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+Encoding Record TermsWithoutChanging the WAL Format
+Raft requires the term number in which every WAL record was originally written. Rather than altering the binary record
+schema of Chapter 2, we encode term boundaries via an in-band term marker: the very first record every newly elected
+leader appends is a Put with an empty key ( "" ) whose 8-byte little-endian value holds the leaderʼs term . Because the
+external HTTP API forbids empty keys (minimum length 1 ), markers can never collide with user data. Every subsequent
+record inherits the term of the most recent marker at or before its index. Listing 4.8 implements marker construction,
+marker detection, and linear-time reconstruction of the terms vector ( terms_of ).
+Listing 4.8 In-band term markers and per-record term reconstruction in raft/src/lib.rs .
+Ok(text) => text,
+Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, None)),
+Err(error) => return Err(error),
+};
+let mut fields = text
+.split_whitespace()
+.map(str::parse::<u64>);
+let invalid = || io::Error::new(io::ErrorKind::InvalidData, "the state file is malformed");
+let term = fields
+.next()
+.and_then(Result::ok)
+.ok_or_else(invalid)?;
+let voted_for = fields
+.next()
+.and_then(Result::ok)
+.map(|id| id as NodeId);
+Ok((term, voted_for))
+}
+impl Member {
+/// Stores the term and the vote. The new file replaces the old one in a
+/// single step, so a crash leaves one of the 2 and not a mixture.
+fn save_state(&self) -> io::Result<()> {
+let temporary = self.directory.join("state.new");
+let vote = self
+.voted_for
+.map_or(String::new(), |id| id.to_string());
+let mut file = File::create(&temporary)?;
+file.write_all(format!("{} {vote}\n", self.term).as_bytes())?;
+if self.sync {
+file.sync_all()?;
+}
+fs::rename(&temporary, self.directory.join(STATE_FILE))?;
+if self.sync {
+File::open(&self.directory)?.sync_all()?;
+}
+Ok(())
+}
+}
+/// The key of a term marker. A client cannot write the empty key, so the
+/// log can use it for a record of its own: the first record a new leader
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+4.4Elections,Voting Safety,and Stepping Down
+Deterministic Staggered Election Timeouts
+A follower expects a heartbeat or Append RPC from its leader every 100 ms tick. If an entire election timeout elapses
+without leader contact, the follower transitions to Candidate and initiates an election. If all followers shared an identical
+timeout, they would stand simultaneously, vote for themselves, and deadlock in repeated split votes. In Listing 4.5,
+election_timeout(id, term) deterministically maps (id, term) to a value between 10 and 19 ticks ( 1.0 s to 1.9 s ):
+distinct members receive staggered timeouts within each term, and each member shifts its timeout on every term
+increment to break accidental alignments while keeping raftsim 100%reproducible.
+Listing 4.9 implements Member::stand , which increments term , records a self-vote, flushes state to disk via
+save_state , resets the election timer, and broadcasts RequestVote carrying the candidateʼs (last_sequence,
+last_term) to every peer.
+Listing 4.9 Initiating a candidacy and persisting self-vote in raft/src/lib.rs .
+/// appends, whose value is the leader's term.
+const MARKER: &str = "";
+fn marker(term: u64) -> Change {
+Change::Put {
+key: MARKER.to_owned(),
+value: term.to_le_bytes().to_vec(),
+}
+}
+/// The term a record starts, if it is a term marker.
+fn marked_term(record: &Record) -> Option<u64> {
+let Change::Put { key, value } = &record.change else {
+return None;
+};
+if key != MARKER {
+return None;
+}
+let term: [u8; 8] = value.as_slice().try_into().ok()?;
+Some(u64::from_le_bytes(term))
+}
+/// The term of each record: the term of the last marker at or before it.
+fn terms_of(records: &[Record], mut term: u64) -> Vec<u64> {
+let mut terms = Vec::with_capacity(records.len());
+for record in records {
+term = marked_term(record).unwrap_or(term);
+terms.push(term);
+}
+terms
+}
+impl Member {
+/// Stands for election in the next term.
+fn stand(&mut self) -> io::Result<Vec<Outgoing>> {
+self.term += 1;
+self.voted_for = Some(self.id);
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+Figure 4-3 traces an eight-step initial shard election from cold start ( term 0 ) through member 3ʼs timeout, disk-backed
+vote grants, term-1 marker commitment, and the first client write at sequence 2 .
+Figure 4-3. Eight-Step Cold-Start Raft Election Across Three Members.
+Step Member1
+Timeout: 17 ticks
+Member2
+Timeout: 14 ticks
+Member3
+Timeout: 11 ticks
+1 Boot T0 Follower · T0 Follower · T0 Follower · T0
+2 Tick 11 Waiting (6 left) Waiting (3 left) Timeout -> Candidate T1
+3 Self-Vote Follower · T0 Follower · T0 fsync term=1, vote=3
+4 ReqVote <- RequestVote(T1, 0) <- RequestVote(T1, 0) Broadcast RequestVote
+5 Grant fsync T1,v=3 -> Grant fsync T1,v=3 -> Grant Collect 3 / 3 votes
+6 Leader Follower · T1 Follower · T1 Promoted to Leader T1
+7 Marker #1 Append & ACK #1 Append & ACK #1 Commit term-1 marker #1
+8 Write #2 Append & ACK #2 Append & ACK #2 Serve client write #2
+Randomized election timeouts (17, 14, 11 ticks) break symmetry so Member 3 starts term 1 alone without a split vote.
+Before serving client write #2, the new leader commits a term-1 marker (#1) to establish current-term commitment.
+Figure 4-3 Initial eight-step election of a three-member shard from boot through term-marker commitment.
+self.save_state()?;
+self.role = Role::Candidate;
+self.leader = None;
+self.votes = 1;
+self.quiet_since = self.now;
+let request = VoteRequest {
+term: self.term,
+candidate: self.id,
+last_sequence: self.last_sequence(),
+last_term: self.last_term(),
+};
+Ok(self
+.peers
+.iter()
+.map(|&to| Outgoing {
+to,
+message: Message::Vote(request),
+})
+.collect())
+}
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+The Three-Part Voting Rule
+A member grants its vote to a candidate if and only if three conditions hold simultaneously:
+NO. VOTING CONDITION SAFETY PROPERTY ENFORCED
+0 request.term == self.term (after stepping up if
+request.term > self.term).
+Prevents stale-term candidates from collecting votes.
+1 self.voted_for is None or already equals
+Some(candidate).
+Guarantees at most one vote per term per member (Election
+Safety, invariant 0).
+2 (request.last_term, request.last_sequence) >=
+(self.last_term(), self.last_sequence()).
+Guarantees the winner holds every record committed in
+earlier terms (Leader Completeness, invariant 1).
+Listing 4.10 implements on_vote (persisting the vote before returning Voted { granted: true } ) and on_voted (tallying
+grants and invoking lead as soon as a majority is reached). Rustʼs lexicographic tuple ordering directly implements Raft ʼs
+log-freshness comparison: higher final term wins first, with log length breaking ties within the same term.
+Listing 4.10 Vote evaluation, durable vote recording, and quorum tallying in raft/src/lib.rs .
+impl Member {
+/// A member grants its vote once in a term, and only to a candidate
+/// whose log is at least as complete as its own.
+fn on_vote(&mut self, request: VoteRequest) -> io::Result<VoteAnswer> {
+if request.term > self.term {
+self.step_down(request.term)?;
+}
+let complete =
+(request.last_term, request.last_sequence) >= (self.last_term(), self.last_sequence());
+let free = self
+.voted_for
+.is_none_or(|id| id == request.candidate);
+let granted = request.term == self.term && complete && free;
+if granted {
+self.voted_for = Some(request.candidate);
+self.save_state()?;
+self.quiet_since = self.now;
+}
+Ok(VoteAnswer {
+term: self.term,
+from: self.id,
+granted,
+})
+}
+fn on_voted(&mut self, answer: VoteAnswer) -> io::Result<Vec<Outgoing>> {
+if answer.term > self.term {
+self.step_down(answer.term)?;
+return Ok(Vec::new());
+}
+if self.role != Role::Candidate || answer.term != self.term || !answer.granted {
+return Ok(Vec::new());
+}
+self.votes += 1;
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+Figure 4-4 demonstrates why term takes precedence over sequence length: member 2 holds a record from term 2
+(reflecting progress from a later leader) and therefore defeats any isolated member that accumulated longer uncommitted
+logs from term 1 .
+Figure 4-4. RaftLog-FreshnessVoting ComparisonAcrossThree Members.
+1. Compare Final Log Entry: (last_term, last_seq) Lexicographically
+Higher final term wins first; if final terms tie, longer sequence wins
+Member1 T1 : #1 T1 : #2 T1 : #3 T1 : #4 (T1, seq 4)
+Member2 T1 : #1 T1 : #2 T1 : #3 T2 : #4 T2 : #5 (T2, seq 5) · Freshest
+Member3 T1 : #1 T1 : #2 T1 : #3 (T1, seq 3) · Stale
+2. Peer Vote Outcomes Under Raft's Up-to-Date Log Rule
+A voter grants its vote only if the candidate's log is at least as fresh as its own
+Candidate: Member2
+(T2, 5) >= M1 and M3
+Peer votes: M1 + M3 (All)
+Wins election
+Candidate: Member1
+(T1, 4) >= M3, but < M2
+Peer votes: M3 only
+M2 denies (T2 > T1)
+Candidate: Member3
+(T1, 3) < M1 and M2
+Peer votes: None
+M1 & M2 both deny
+Raft compares (last_term, last_seq) lexicographically: Member
+2's term-2 entry beats both term-1 logs regardless of length.
+Member 1 beats Member 3 on sequence length (4 > 3) within term 1, while Member 3 receives zero peer votes.
+Figure 4-4 Log-freshness comparison across three replicas comparing final term before final sequence.
+Because every acknowledged record resides on a majority and every winning candidate collects votes from a majority,
+quorum intersection guarantees that at least one voter holds the acknowledged record. That voter refuses any candidate
+with a less-fresh log, automating the longest-log promotion rule that an operator executed manually in Chapter 3.
+Ascending to Leadership and Stepping Down
+Upon collecting a majority of votes, Member::lead (Listing 4.11) initializes every peerʼs next guess to
+self.last_sequence() , appends the new termʼs in-band marker to the WAL, and immediately broadcasts initial Append
+RPCs to assert authority and commit the marker.
+Listing 4.11 Transitioning to leader and appending the term marker in raft/src/lib.rs .
+if self.votes >= self.majority() {
+self.lead()
+} else {
+Ok(Vec::new())
+}
+}
+}
+impl Member {
+/// Becomes the leader of the current term. The first record of the term
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+Whenever any member receives any RPC or reply carrying a term strictly greater than self.term , Listing 4.12
+( step_down ) immediately adopts the higher term, clears voted_for , persists state , and reverts to Follower . For a
+partitioned former leader, this single rule immediately terminates stale authority upon reconnection.
+Listing 4.12 Adopting a higher term and reverting to follower in raft/src/lib.rs .
+4.5Log Matching and Conflicting-Tail Repair
+In Chapter 3, a returning former leader had to wipe its disk because uncommitted records at the end of its log could
+conflict with records written by a new leader at the same sequence indices. Raft resolves divergent tails automatically via
+the Log Matching Property (Figure 4-5): if two logs contain an entry with the same (index, term) , then both logs are
+/// is its marker. When a majority has stored the marker, every earlier
+/// record is committed with it.
+fn lead(&mut self) -> io::Result<Vec<Outgoing>> {
+self.role = Role::Leader;
+self.leader = Some(self.id);
+let next = self.last_sequence();
+self.progress = self
+.peers
+.iter()
+.map(|&peer| {
+(
+peer,
+Progress {
+next,
+matched: 0,
+heard: self.now,
+},
+)
+})
+.collect();
+let record = self.log.append(marker(self.term))?;
+self.records.push(record);
+self.terms.push(self.term);
+Ok(self.replicate())
+}
+}
+impl Member {
+/// Moves to a newer term as a follower. The vote of the old term does
+/// not carry over.
+fn step_down(&mut self, term: u64) -> io::Result<()> {
+if term > self.term {
+self.term = term;
+self.voted_for = None;
+self.save_state()?;
+}
+self.role = Role::Follower;
+self.leader = None;
+self.progress.clear();
+Ok(())
+}
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+guaranteed identical across every preceding index 1 through index .
+Figure 4-2. RaftLog Matching Propertyand SafetyAcrossTermBoundaries.
+Replicated Log Index Grid Across Terms 1 to 3
+Identical (index, term) implies identical prefix · Leader truncates conflicting follower tails
+Index 1 Index 2 Index 3 Index 4 Index 5 Index 6
+Leader (T3) T1 · x=1 T1 · y=2 T2 · x=5 T3 · z=9 T3 · x=7 (empty)
+Follower A (T3) T1 · x=1 T1 · y=2 T2 · x=5 T3 · z=9 (pending) (empty)
+Follower B (Old) T1 · x=1 T1 · y=2 T2 · x=5 T2 · z=4 T2 · w=8 (truncate)
+Committed prefix (Idx 1..3) Current-term quorum (Idx 4, T3) Divergent T2 tail overwritten
+1. Consistency Check and Truncation
+AppendEntries verifies (prevLogIndex, prevLogTerm)
+Conflict Resolution on Follower B
+Rejects prev=(4, T3) -> leader backs up to
+Index 3 and overwrites stale T2 entries
+2. Current-Term Commit Rule
+Prevents overwriting old-term majority entries
+Commit Only Current-Term Entries
+Index 4 (T3) replicates to 2 of 3 nodes,
+indirectly committing all preceding entries
+Raft enforces the Log Matching Property by checking both prevLogIndex and
+prevLogTerm on every AppendEntries RPC and overwriting any conflicting follower suffix.
+A new leader commits entries from earlier terms only indirectly by
+committing an entry from its own current term on a majority of servers.
+Figure 4-5 Raft Log Matching Property across term boundaries and deterministic truncation of conflicting follower tails.
+A follower validates every incoming Append against three sequential checks (Figure 4-6):
+1. Is msg.term >= self.term ? If not, refuse and report self.term .
+2. Does the follower hold a record at msg.previous_sequence ? If not, refuse and report self.last_sequence() .
+3. Does the followerʼs record at msg.previous_sequence have term equal to msg.previous_term ? If not, refuse and
+report msg.previous_sequence - 1 so the leader steps backward by one index until reaching the highest matching
+prefix.
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+Figure 4-6. Three-Check DecisionTree Inside Member::on_append.
+1. Term Check
+msg.term >=
+local_term ?
+Pass: reset timer
+2. Presence Check
+log contains
+prev_seq ?
+3. Term Match
+term[prev_seq] ==
+prev_term ?
+4. Member::store
+Skip matching prefix
+Truncate conflicts
+Append + fsync
+Advance commit
+appended = true
+Reject: Stale Term
+appended = false
+Timer unchanged
+Reject: Too Short
+appended = false
+Leader backtracks
+Reject: Conflict
+appended = false
+Leader backtracks
+Yes Yes Yes
+No No No
+Side effect of Check 1: recognizing a valid term resets the election timeout and records leader_id immediately,
+even if Check 2 or Check 3 rejects due to a missing prefix or term mismatch.
+Three sequential checks enforce the Raft Log Matching Property before mutating the follower's log.
+Check 1 also suppresses unnecessary elections while a lagging follower catches up via backtracking.
+Figure 4-6 Three-check validation inside Member::on_append .
+Listing 4.13 implements Member::on_append , resetting the election timer upon accepting the current leaderʼs term and
+invoking store plus apply_committed once all three checks pass.
+Listing 4.13 Three-check Append validation in raft/src/lib.rs .
+impl Member {
+fn on_append(&mut self, request: AppendRequest) -> io::Result<AppendAnswer> {
+let refuse = |member: &Member, last_sequence| AppendAnswer {
+term: member.term,
+from: member.id,
+appended: false,
+last_sequence,
+};
+if request.term < self.term {
+return Ok(refuse(self, self.last_sequence()));
+}
+// A message of the current term or a newer one comes from the leader.
+self.step_down(request.term)?;
+self.leader = Some(request.leader);
+self.quiet_since = self.now;
+if request.previous_sequence > self.last_sequence() {
+return Ok(refuse(self, self.last_sequence()));
+}
+if self.term_at(request.previous_sequence) != request.previous_term {
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+Once all three checks pass, both logs agree up to previous_sequence . Listing 4.14 ( store ) walks incoming records
+forward: identical entries (matching both term and payload) are skipped idempotently; at the first diverging index,
+truncate removes the conflicting tail from memory and disk, and the remaining leader suffix is appended in a single
+batched fsync (Figure 4-7).
+return Ok(refuse(self, request.previous_sequence - 1));
+}
+let matched = request.previous_sequence + request.records.len() as u64;
+self.store(
+request.previous_sequence,
+request.previous_term,
+request.records,
+)?;
+self.commit(
+request
+.committed_sequence
+.min(matched),
+);
+Ok(AppendAnswer {
+term: self.term,
+from: self.id,
+appended: true,
+last_sequence: matched,
+})
+}
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+Figure 4-7. Divergent Tail Reconciliation Inside Member::store.
+Reconciling Divergent Follower Tail (d, e, x, y) Against Leader Batch (e, f, g, h)
+Idempotent skip of matching record #5, truncation of conflicting (x, y), and single batched append of (f, g, h)
+Index #4 Index #5 Index #6 Index #7 Index #8
+Follower Before
+Divergent tail (x, y)
+d
+prefix
+e
+matches
+x
+conflict
+y
+conflict
+empty
+Leader Batch
+Sent after prev #4
+prev #4
+anchor
+e
+same
+f
+new
+g
+new
+h
+new
+1. Skip #5 2. Truncate (x, y) 3. Append (f,g,h)
+Follower After
+Matches leader log
+d
+kept
+e
+skipped
+f
+appended
+g
+appended
+h
+appended
+All new records (f, g, h) are written and fsynced in a single batched append after truncating the conflicting suffix.
+Skipping matching record #5 makes AppendEntries idempotent
+under network retries without rewriting valid disk prefixes.
+Only the divergent suffix (x, y) is truncated before appending (f, g, h) in one WAL write.
+Figure 4-7 Idempotent prefix skipping, conflict truncation, and batched suffix append inside Member::store .
+Listing 4.14 Reconciling matching prefixes and truncating conflicting tails in raft/src/lib.rs .
+impl Member {
+/// Makes the log equal to the leader's from `previous` onward: records
+/// the member already has are skipped, a record that differs is removed
+/// together with everything after it, and the rest is appended.
+fn store(&mut self, previous: u64, previous_term: u64, records: Vec<Record>) -> io::Result<()> {
+let terms = terms_of(&records, previous_term);
+let mut fresh = 0;
+for (index, record) in records.iter().enumerate() {
+let sequence = previous + index as u64 + 1;
+if sequence > self.last_sequence() {
+break;
+}
+if self.term_at(sequence) != terms[index]
+|| &self.records[sequence as usize - 1] != record
+{
+self.truncate(sequence - 1)?;
+break;
+}
+fresh = index + 1;
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+kv/src/log.rs
+Listing 4.15 implements Member::truncate . Although invariant 2 proves that a legitimate leader will never ask a follower to
+truncate a committed index, truncate asserts keep >= self.committed explicitly and returns an error if violated.
+Defensive invariant checks convert potential latent bugs or disk corruption into immediate fail-stop halts rather than
+invisible data loss. To find the exact on-disk byte offset for truncation without storing a separate offset table, truncate
+sums the encoded frame lengths of the retained prefix.
+Listing 4.15 Guarded uncommitted-tail truncation in raft/src/lib.rs .
+On-disk truncation extends kv::log from Chapter 2 with Log::truncate . Listing 4.16 recalls the imports of
+kv/src/log.rs , and Listing 4.17 implements Log::truncate , calling set_len(bytes) , seeking to the new end, syncing the
+file via sync_all , and resetting self.next . This refines invariant 3 of Chapter 2: committed records are never
+overwritten, whereas uncommitted tail records beyond committed may be cleanly excised during Raft log repair.
+Listing 4.16 Imports of kv/src/log.rs .
+if fresh < records.len() {
+self.log
+.append_records(&records[fresh..])?;
+self.records
+.extend_from_slice(&records[fresh..]);
+self.terms
+.extend_from_slice(&terms[fresh..]);
+}
+Ok(())
+}
+}
+impl Member {
+/// Removes the records after `keep`. Only records that are not
+/// committed can differ from the leader's, so none of them is applied.
+fn truncate(&mut self, keep: u64) -> io::Result<()> {
+if keep < self.committed {
+return Err(io::Error::other(format!(
+"record {} is committed and differs from the leader's",
+keep + 1
+)));
+}
+let length: usize = self.records[..keep as usize]
+.iter()
+.map(|record| record.encode().len())
+.sum();
+self.discarded += self.last_sequence() - keep;
+self.log
+.truncate(keep, length as u64)?;
+self.records.truncate(keep as usize);
+self.terms.truncate(keep as usize);
+Ok(())
+}
+}
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use crate::record::{Change, Decoded, Record};
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kv/src/log.rs
+raft/src/lib.rs
+Listing 4.17 Truncating uncommitted tail bytes in kv/src/log.rs .
+Leader Per-Follower Progress ( next and matched )
+For every peer, the leader tracks two distinct indices: next (optimistic cursor that decrements upon log-mismatch
+refusal) and matched (monotonically increasing confirmed index used exclusively by the commit rule). Listing 4.18
+implements Member::on_appended , updating peer progress, advancing committed via advance , and emitting an immediate
+follow-up Append whenever the peer still lags behind the leaderʼs WAL.
+Listing 4.18 Processing Appended replies and advancing follower cursors in raft/src/lib.rs .
+impl Log {
+/// Removes the records after record `keep`, which ends at byte `length`
+/// of the file. A follower uses this to discard records that were never
+/// committed and that differ from the leader's.
+pub fn truncate(&mut self, keep: u64, length: u64) -> io::Result<()> {
+self.file.set_len(length)?;
+if self.sync {
+self.file.sync_all()?;
+}
+self.next = keep + 1;
+Ok(())
+}
+}
+impl Member {
+fn on_appended(&mut self, answer: AppendAnswer) -> io::Result<Vec<Outgoing>> {
+if answer.term > self.term {
+self.step_down(answer.term)?;
+return Ok(Vec::new());
+}
+if self.role != Role::Leader || answer.term != self.term {
+return Ok(Vec::new());
+}
+let now = self.now;
+let Some(progress) = self.progress.get_mut(&answer.from) else {
+return Ok(Vec::new());
+};
+progress.heard = now;
+progress.next = answer.last_sequence;
+if answer.appended {
+progress.matched = progress
+.matched
+.max(answer.last_sequence);
+}
+let behind = !answer.appended || answer.last_sequence < self.last_sequence();
+self.advance();
+Ok(if behind {
+self.append_for(answer.from)
+.into_iter()
+.collect()
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+4.6Current-Term Commit Rule and Pure Event Loop
+Listing 4.19 implements apply_committed and advance . Unlike Chapter 3ʼs single-term majority_sequence , Raft ʼs
+advance commits index candidate by replica counting only if self.term_of(candidate) == self.term .
+Listing 4.19 Current-term commit rule and state-machine application in raft/src/lib.rs .
+Restricting direct replica-count commits to entries of the current term closes a subtle Raft safety hazard (Figure 8 of the
+Raft paper): an entry written in an earlier term can be replicated to a majority yet still be overwritten by a future leader
+elected by a disjoint quorum of peers carrying an intermediate term, until a record from the current term reaches a
+majority. Once a current-term record reaches a majority, the Log Matching Property locks in all preceding entries
+indirectly. Here the term marker performs its second role: appending and committing the term marker immediately upon
+election commits every inherited prior-term entry without waiting for a client write to arrive.
+} else {
+Vec::new()
+})
+}
+}
+impl Member {
+/// Applies the records up to `sequence` that are not applied yet. Term
+/// markers are records of the log and are not entries.
+fn commit(&mut self, sequence: u64) {
+let until = sequence.min(self.last_sequence());
+// A record that marks the start of a term changes no key.
+let changes: Vec<Record> = (self.committed..until)
+.map(|index| self.records[index as usize].clone())
+.filter(|record| marked_term(record).is_none())
+.collect();
+for record in changes {
+apply(&mut self.entries, record);
+}
+self.committed = self.committed.max(until);
+}
+/// The leader's commit rule. A record of an earlier term is not counted
+/// on its own: it becomes committed together with the first record of
+/// the leader's own term that a majority has stored.
+fn advance(&mut self) {
+let mut stored: Vec<u64> = self
+.progress
+.values()
+.map(|progress| progress.matched)
+.collect();
+stored.push(self.last_sequence());
+stored.sort_unstable_by(|a, b| b.cmp(a));
+let on_majority = stored[self.majority() - 1];
+if on_majority > self.committed && self.term_at(on_majority) == self.term {
+self.commit(on_majority);
+}
+}
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+raft/src/lib.rs
+Because raft owns neither clocks nor sockets, callers drive it through three pure entry points: tick (Listing 4.20)
+advances heartbeat or election timers; handle (Listing 4.21) dispatches incoming peer messages and returns outbound
+Envelope batches; and client methods (Listing 4.22) enforce can_read (requiring leadership, committed term marker so
+inherited state is applied, and majority heartbeat contact within the past 10 ticks) and propose .
+Listing 4.20 Logical clock tick driving heartbeats and election timeouts in raft/src/lib.rs .
+Listing 4.21 Central message dispatcher in raft/src/lib.rs .
+impl Member {
+/// Advances the member's clock by one tick. A leader sends every
+/// follower a message. A follower or a candidate that has waited for
+/// its election timeout stands for election.
+pub fn tick(&mut self) -> io::Result<Vec<Outgoing>> {
+self.now += 1;
+if self.role == Role::Leader {
+return Ok(self.replicate());
+}
+if self.now - self.quiet_since >= election_timeout(self.id, self.term) {
+return self.stand();
+}
+Ok(Vec::new())
+}
+/// A message for every follower: the records it lacks, or a heartbeat.
+pub fn replicate(&self) -> Vec<Outgoing> {
+self.peers
+.iter()
+.filter_map(|&peer| self.append_for(peer))
+.collect()
+}
+fn append_for(&self, peer: NodeId) -> Option<Outgoing> {
+let from = self
+.progress
+.get(&peer)?
+.next
+.min(self.last_sequence());
+let request = AppendRequest {
+term: self.term,
+leader: self.id,
+previous_sequence: from,
+previous_term: self.term_at(from),
+records: self.records[from as usize..].to_vec(),
+committed_sequence: self.committed,
+};
+Some(Outgoing {
+to: peer,
+message: Message::Append(request),
+})
+}
+}
+impl Member {
+/// Processes a message and returns the messages to send in response.
+pub fn handle(&mut self, message: Message) -> io::Result<Vec<Outgoing>> {
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+Listing 4.22 Client read guard and write proposal entry points in raft/src/lib.rs .
+match message {
+Message::Append(request) => {
+let to = request.leader;
+let answer = self.on_append(request)?;
+Ok(vec![Outgoing {
+to,
+message: Message::Appended(answer),
+}])
+}
+Message::Vote(request) => {
+let to = request.candidate;
+let answer = self.on_vote(request)?;
+Ok(vec![Outgoing {
+to,
+message: Message::Voted(answer),
+}])
+}
+Message::Appended(answer) => self.on_appended(answer),
+Message::Voted(answer) => self.on_voted(answer),
+}
+}
+}
+impl Member {
+/// Whether this member is the leader and every record of its log is
+/// committed, so that it can accept a write.
+pub fn is_settled(&self) -> bool {
+self.role == Role::Leader && self.committed == self.last_sequence()
+}
+/// Checks the condition of a write and appends its record to the log.
+/// The caller sends the messages of `replicate` afterwards.
+pub fn propose(&mut self, change: Change, condition: Condition) -> Result<u64, StoreError> {
+let key = match &change {
+Change::Put { key, .. } | Change::Delete { key } => key,
+};
+let current = self
+.entries
+.get(key)
+.map(|entry| entry.version);
+if matches!(change, Change::Delete { .. }) && current.is_none() {
+return Err(StoreError::NotFound);
+}
+check(condition, current)?;
+let record = self.log.append(change)?;
+let sequence = record.sequence;
+self.records.push(record);
+self.terms.push(self.term);
+Ok(sequence)
+}
+/// Whether this member may answer a read: it is the leader, the marker
+/// of its term is committed, and a majority of the members, itself
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raftsim/src/main.rs
+raftsim/src/main.rs
+4.7Deterministic Randomized Simulation ( raftsim )
+Decoupling Member from system clocks and TCP sockets lets raftsim run three full disk-backed Raft members inside
+one deterministic process, controlling every tick, message reordering, packet drop, process crash, and restart.
+Listing 4.23 declares the imports of raftsim/src/main.rs , and Listing 4.24 provides a seeded deterministic pseudo-
+random generator ( xorshift64 ) so any discovered failure replays identically on demand.
+Listing 4.23 Imports of raftsim/src/main.rs .
+Listing 4.24 Seeded deterministic pseudo-random generator in raftsim/src/main.rs .
+/// included, has answered within the last 10 ticks.
+pub fn can_read(&self) -> bool {
+let recent = self
+.progress
+.values()
+.filter(|progress| self.now - progress.heard < 10)
+.count();
+self.role == Role::Leader
+&& self.term_at(self.committed) == self.term
+&& recent + 1 >= self.majority()
+}
+pub fn get(&self, key: &str) -> Option<&Entry> {
+self.entries.get(key)
+}
+}
+use std::collections::BTreeMap;
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use kv::{Change, Condition};
+use raft::{Member, NodeId, Outgoing, Role};
+/// A generator of pseudo-random numbers. The same seed gives the same
+/// numbers, so a run that fails can be repeated exactly.
+struct Random(u64);
+impl Random {
+fn next(&mut self) -> u64 {
+self.0 ^= self.0 << 13;
+self.0 ^= self.0 >> 7;
+self.0 ^= self.0 << 17;
+self.0
+}
+/// A number below `bound`.
+fn below(&mut self, bound: usize) -> usize {
+(self.next() % bound as u64) as usize
+}
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+Raft
+raftsim/src/main.rs
+Listing 4.25 implements the in-process Cluster harness managing member directories, crash/restart lifecycles, an
+unordered in-flight message queue, and an external oracle tracking acknowledged writes.
+Listing 4.25 In-process cluster harness in raftsim/src/main.rs .
+const MEMBERS: [NodeId; 3] = [1, 2, 3];
+/// A write that a leader has accepted and not yet committed.
+struct Pending {
+leader: NodeId,
+term: u64,
+sequence: u64,
+key: String,
+}
+struct Cluster {
+root: PathBuf,
+/// The members that are running. A crashed member is absent.
+up: BTreeMap<NodeId, Member>,
+/// The messages that are on their way.
+network: Vec<Outgoing>,
+pending: Vec<Pending>,
+/// The sequence and the key of every acknowledged write.
+acknowledged: Vec<(u64, String)>,
+/// The leader that was seen in each term.
+leaders: BTreeMap<u64, NodeId>,
+discarded: u64,
+writes: u64,
+}
+impl Cluster {
+fn open(root: &Path) -> Result<Cluster, Box<dyn Error>> {
+let mut cluster = Cluster {
+root: root.to_owned(),
+up: BTreeMap::new(),
+network: Vec::new(),
+pending: Vec::new(),
+acknowledged: Vec::new(),
+leaders: BTreeMap::new(),
+discarded: 0,
+writes: 0,
+};
+for id in MEMBERS {
+cluster.start(id)?;
+}
+Ok(cluster)
+}
+fn start(&mut self, id: NodeId) -> Result<(), Box<dyn Error>> {
+let peers = MEMBERS
+.iter()
+.copied()
+.filter(|&peer| peer != id)
+.collect();
+let member = Member::open(
+&self
+.root
+.join(format!("member-{id}")),
+id,
+peers,
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+false,
+)?;
+self.up.insert(id, member);
+Ok(())
+}
+/// Stops a member. Its files remain, and its memory is lost.
+fn crash(&mut self, id: NodeId) {
+if let Some(member) = self.up.remove(&id) {
+self.discarded += member.discarded();
+}
+}
+fn tick(&mut self, id: NodeId) -> Result<(), Box<dyn Error>> {
+if let Some(member) = self.up.get_mut(&id) {
+self.network.extend(member.tick()?);
+}
+self.check()
+}
+/// Delivers the message at `index`. A message for a member that is
+/// down is lost.
+fn deliver(&mut self, index: usize) -> Result<(), Box<dyn Error>> {
+let Outgoing { to, message } = self.network.remove(index);
+if let Some(member) = self.up.get_mut(&to) {
+self.network
+.extend(member.handle(message)?);
+}
+self.check()
+}
+/// Delivers one of the messages that are on their way, chosen at random.
+fn deliver_any(&mut self, random: &mut Random) -> Result<(), Box<dyn Error>> {
+if self.network.is_empty() {
+return Ok(());
+}
+self.deliver(random.below(self.network.len()))
+}
+/// Loses one of the messages that are on their way.
+fn lose_any(&mut self, random: &mut Random) {
+if !self.network.is_empty() {
+self.network
+.remove(random.below(self.network.len()));
+}
+}
+/// Starts a member that is down.
+fn restart(&mut self, id: NodeId) -> Result<(), Box<dyn Error>> {
+if self.up.contains_key(&id) {
+return Ok(());
+}
+self.start(id)
+}
+/// Delivers messages until none is on its way.
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raftsim/src/main.rs
+After every single simulation step, Listing 4.26 ( check ) asserts all three safety invariants: no two live members lead the
+same term (Election Safety), every two members with entries committed at the same sequence agree on identical record
+contents (State Machine Safety), and every write acknowledged by a leader while still leading its proposal term remains
+intact after recovery (Leader Completeness).
+Listing 4.26 Per-step safety invariant checker in raftsim/src/main.rs .
+fn deliver_all(&mut self) -> Result<(), Box<dyn Error>> {
+while !self.network.is_empty() {
+self.deliver(0)?;
+}
+Ok(())
+}
+/// Sends a write to a leader that can accept one, if there is one.
+fn write(&mut self) -> Result<bool, Box<dyn Error>> {
+let Some(leader) = self
+.up
+.values_mut()
+.find(|member| member.is_settled())
+else {
+return Ok(false);
+};
+self.writes += 1;
+let key = format!("key-{}", self.writes);
+let change = Change::Put {
+key: key.clone(),
+value: b"1".to_vec(),
+};
+let sequence = leader.propose(change, Condition::Always)?;
+self.pending.push(Pending {
+leader: leader.id(),
+term: leader.term(),
+sequence,
+key,
+});
+self.network
+.extend(leader.replicate());
+Ok(true)
+}
+fn leader(&self) -> Option<&Member> {
+self.up
+.values()
+.filter(|member| member.role() == Role::Leader)
+.max_by_key(|member| member.term())
+}
+}
+impl Cluster {
+/// The properties that must hold after every step.
+fn check(&mut self) -> Result<(), Box<dyn Error>> {
+// No 2 members lead the same term.
+for member in self
+.up
+.values()
+.filter(|member| member.role() == Role::Leader)
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+{
+let first = *self
+.leaders
+.entry(member.term())
+.or_insert(member.id());
+if first != member.id() {
+return Err(format!(
+"members {first} and {} both lead term {}",
+member.id(),
+member.term()
+)
+.into());
+}
+}
+// A write is acknowledged when the leader that accepted it, still
+// leading the same term, has committed its record.
+let up = &self.up;
+let committed = |write: &Pending| {
+up.get(&write.leader)
+.is_some_and(|leader| {
+leader.role() == Role::Leader
+&& leader.term() == write.term
+&& leader.committed() >= write.sequence
+})
+};
+let (done, waiting): (Vec<Pending>, Vec<Pending>) = self
+.pending
+.drain(..)
+.partition(committed);
+self.acknowledged.extend(
+done.into_iter()
+.map(|write| (write.sequence, write.key)),
+);
+self.pending = waiting;
+// Every member that has committed the sequence of an acknowledged
+// write holds that write at that sequence.
+for (sequence, key) in &self.acknowledged {
+for member in self
+.up
+.values()
+.filter(|member| member.committed() >= *sequence)
+{
+let holds = matches!(&member.records()[*sequence as usize - 1].change, Change::Put { key:
+held, .. } if held == key);
+if !holds {
+return Err(format!(
+"member {} lost the acknowledged write of {key}",
+member.id()
+)
+.into());
+}
+}
+}
+Ok(())
+}
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raftsim/src/main.rs
+Listing 4.27 runs a deterministic scripted scenario that elects member 3, commits three writes, appends uncommitted
+record 5 on member 3 and crashes it, elects member 1 in term 2, commits a conflicting write at record 5/6, restarts
+member 3, and verifies that member 3 truncates its uncommitted record 5 and converges cleanly.
+Listing 4.27 Scripted leader-crash and conflicting-tail repair scenario in raftsim/src/main.rs .
+fn show(cluster: &Cluster) -> String {
+let describe = |id: &NodeId| match cluster.up.get(id) {
+Some(member) => format!(
+"{id}: {:?} term {} log {}",
+member.role(),
+member.term(),
+member.last_sequence()
+),
+None => format!("{id}: down"),
+};
+MEMBERS
+.iter()
+.map(describe)
+.collect::<Vec<_>>()
+.join(" | ")
+}
+/// Ticks every running member, delivering all messages after each tick,
+/// until a member leads. It returns the number of ticks.
+fn elect(cluster: &mut Cluster) -> Result<u64, Box<dyn Error>> {
+let mut ticks = 0;
+while cluster
+.up
+.values()
+.all(|member| !member.is_settled())
+{
+ticks += 1;
+for id in MEMBERS {
+cluster.tick(id)?;
+}
+cluster.deliver_all()?;
+}
+Ok(ticks)
+}
+fn cases(root: &Path) -> Result<(), Box<dyn Error>> {
+let mut cluster = Cluster::open(root)?;
+println!("start: {}", show(&cluster));
+let ticks = elect(&mut cluster)?;
+println!("after {ticks:2} ticks: {}", show(&cluster));
+for _ in 0..3 {
+cluster.write()?;
+cluster.deliver_all()?;
+}
+println!(
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raftsim/src/main.rs
+Listing 4.28 executes 200 randomized runs of 600 steps each (40%tick, 42%deliver random in-flight message, 5%drop
+message, 3%crash member, 4%restart member, 6%client write), healing all members at the end of every run to verify
+convergence on one leader, identical logs, and every acknowledged key. Listing 4.29 runs both suites from main .
+Listing 4.28 200 randomized crash-and-partition runs in raftsim/src/main.rs .
+"after 3 writes: {}, {} acknowledged",
+show(&cluster),
+cluster.acknowledged.len()
+);
+// The leader accepts a write and crashes before it sends the record.
+let old = cluster
+.leader()
+.map(Member::id)
+.ok_or("no leader")?;
+cluster.write()?;
+cluster.network.clear();
+cluster.crash(old);
+println!(
+"leader {old} appends record 5 and crashes: {}",
+show(&cluster)
+);
+let ticks = elect(&mut cluster)?;
+println!("after {ticks:2} ticks: {}", show(&cluster));
+cluster.write()?;
+cluster.deliver_all()?;
+println!(
+"after 1 write: {}, {} acknowledged",
+show(&cluster),
+cluster.acknowledged.len()
+);
+cluster.start(old)?;
+println!("member {old} returns: {}", show(&cluster));
+for _ in 0..2 {
+for id in MEMBERS {
+cluster.tick(id)?;
+}
+cluster.deliver_all()?;
+}
+let discarded = cluster
+.up
+.get(&old)
+.map_or(0, Member::discarded);
+println!("after 2 ticks: {}", show(&cluster));
+println!(
+"member {old} discarded {discarded} record that was never committed, and holds the leader's records
+in its place"
+);
+Ok(())
+}
+const RUNS: u64 = 200;
+const STEPS: usize = 600;
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+/// One run: random ticks, deliveries, losses, crashes, restarts and writes.
+fn run(root: &Path, seed: u64) -> Result<Cluster, Box<dyn Error>> {
+let mut cluster = Cluster::open(root)?;
+let mut random = Random(seed);
+for _ in 0..STEPS {
+let id = MEMBERS[random.below(MEMBERS.len())];
+match random.below(100) {
+0..40 => cluster.tick(id)?,
+40..82 => cluster.deliver_any(&mut random)?,
+82..87 => cluster.lose_any(&mut random),
+87..90 => cluster.crash(id),
+90..94 => cluster.restart(id)?,
+94.. => cluster.write().map(drop)?,
+}
+}
+recover(&mut cluster)?;
+Ok(cluster)
+}
+/// Ends the faults: every member runs and every message arrives. The
+/// members must then agree on a leader and on a log that holds every
+/// acknowledged write.
+fn recover(cluster: &mut Cluster) -> Result<(), Box<dyn Error>> {
+for id in MEMBERS {
+if !cluster.up.contains_key(&id) {
+cluster.start(id)?;
+}
+}
+let agreed = |cluster: &Cluster| {
+cluster
+.leader()
+.is_some_and(|leader| {
+leader.is_settled()
+&& cluster
+.up
+.values()
+.all(|member| member.records() == leader.records())
+})
+};
+for _ in 0..200 {
+if agreed(cluster) {
+break;
+}
+for id in MEMBERS {
+cluster.tick(id)?;
+}
+cluster.deliver_all()?;
+}
+if !agreed(cluster) {
+return Err("the members did not agree after the faults ended".into());
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raftsim/src/main.rs
+Listing 4.29 Entry point of raftsim/src/main.rs .
+let leader = cluster
+.leader()
+.ok_or("the members have no leader after the faults ended")?;
+for (sequence, key) in &cluster.acknowledged {
+if leader
+.get(key)
+.is_none_or(|entry| entry.version != *sequence)
+{
+return Err(
+format!("the acknowledged write of {key} is missing after recovery").into(),
+);
+}
+}
+Ok(())
+}
+fn runs(root: &Path) -> Result<(), Box<dyn Error>> {
+let (mut leaders, mut acknowledged, mut discarded, mut most_terms) = (0, 0, 0, 0);
+for seed in 1..=RUNS {
+let directory = root.join(format!("run-{seed}"));
+let mut cluster = run(&directory, seed)?;
+for id in MEMBERS {
+cluster.crash(id);
+}
+leaders += cluster.leaders.len();
+acknowledged += cluster.acknowledged.len();
+discarded += cluster.discarded;
+most_terms = most_terms.max(
+cluster
+.leaders
+.keys()
+.next_back()
+.copied()
+.unwrap_or(0),
+);
+fs::remove_dir_all(&directory)?;
+}
+println!("{RUNS} runs of {STEPS} random steps:");
+println!(" {leaders} leaders were elected, and no term had 2 leaders");
+println!(" {acknowledged} writes were acknowledged, and every one was present after recovery");
+println!(
+" {discarded} uncommitted records were discarded by members whose log differed from a leader's"
+);
+println!(" the highest term reached in a run was {most_terms}");
+Ok(())
+}
+fn main() -> Result<(), Box<dyn Error>> {
+let root = env::temp_dir().join(format!("raftsim-{}", process::id()));
+let result = cases(&root.join("cases")).and_then(|()| runs(&root));
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+Running raftsim exercises 480 elections, 504 acknowledged writes, and 18 divergent uncommitted tail truncations with
+zero invariant violations:
+OBSERVED OUTPUT VERIFIED CONSENSUS PROPERTY
+after 11 ticks: 3: Leader term 1 log 1 Shortest deterministic timeout wins term 1 and commits the term-1 marker at
+index 1.
+leader 3 appends record 5 and crashes Uncommitted record 5 exists solely on member 3.
+after 10 ticks: 1: Leader term 2 log 5 Surviving quorum elects member 1 in term 2, writing term-2 marker at index 5.
+member 3 returns ... after 2 ticks:
+Follower term 2 log 6
+Returning former leader detects conflict at index 5, truncates its uncommitted
+record, and adopts the leaderʼs suffix.
+480 leaders were elected, and no term
+had 2 leaders
+Election Safety (invariant 0) held at every step of all 200 runs.
+504 writes were acknowledged, and every
+one was present
+Leader Completeness (invariant 1) held across every failover.
+18 uncommitted records were discarded Log Matching and conflict truncation resolved 18 divergent tails without losing
+any acknowledged write.
+Mutation Testing the Simulator Itself
+A passing test suite warrants confidence only when we verify that it detects real protocol violations. We intentionally
+disabled three Raft safety rules one at a time and re-ran raftsim :
+SAFETY RULE DISABLED SIMULATOR OUTCOME
+Log-completeness check in on_vote Detected: member 2 lost acknowledged write of key-1
+Single-vote-per-term check in on_vote Detected: members 1 and 3 both lead term 4
+Current-term-only commit check in advance Not detected: all 200 three-node runs passed
+fs::remove_dir_all(&root)?;
+result
+}
+$ cargo run --release -p raftsim
+start: 1: Follower term 0 log 0 | 2: Follower term 0 log 0 | 3: Follower term 0 log 0
+after 11 ticks: 1: Follower term 1 log 1 | 2: Follower term 1 log 1 | 3: Leader term 1 log 1
+after 3 writes: 1: Follower term 1 log 4 | 2: Follower term 1 log 4 | 3: Leader term 1 log 4, 3
+acknowledged
+leader 3 appends record 5 and crashes: 1: Follower term 1 log 4 | 2: Follower term 1 log 4 | 3: down
+after 10 ticks: 1: Leader term 2 log 5 | 2: Follower term 2 log 5 | 3: down
+after 1 write: 1: Leader term 2 log 6 | 2: Follower term 2 log 6 | 3: down, 4 acknowledged
+member 3 returns: 1: Leader term 2 log 6 | 2: Follower term 2 log 6 | 3: Follower term 1 log 5
+after 2 ticks: 1: Leader term 2 log 6 | 2: Follower term 2 log 6 | 3: Follower term 2 log 6
+member 3 discarded 1 record that was never committed, and holds the leader's records in its place
+200 runs of 600 random steps:
+480 leaders were elected, and no term had 2 leaders
+504 writes were acknowledged, and every one was present after recovery
+18 uncommitted records were discarded by members whose log differed from a leader's
+the highest term reached in a run was 8
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+That third outcome deserves explicit engineering candor. The current-term commit restriction is mandatory for Raft
+correctness and remains implemented in advance , yet triggering its counterexample (Figure 8 of Ongaro and Ousterhout)
+typically requires five members and a specific multi-term cascade of crashes. Our 200 three-node runs provide strong
+empirical validation for voting safety and log repair, and zero empirical coverage of the earlier-term commit edge case.
+Distinguishing what a test actually exercises from what it leaves uncovered is essential to honest systems verification.
+4.8Low-Level Architecture of kvraft
+We now connect the verified raft::Member engine to a real 100 ms clock, tonic gRPC transport, and axum HTTP
+endpoints in kvraft .
+LOW-LEVEL DESIGN: LEADER ELECTION
+Crates
+CRATE KIND RESPONSIBILITIES
+raft library Pure Member state machine: roles, durable voting, term markers, log repair, and current-term commit
+raftsi
+m
+binary Deterministic crash-and-partition simulator (200 randomized runs + scripted repair test)
+kvraft binary Networked Raft node: rpc (Replication + Election gRPC services), node (clock, async dispatch,
+reads/writes), main (HTTP API)
+probe binary Continuous write-availability client measuring the maximum failover pause across shard members
+Summaryof Member Transitions
+TRIGGER EVENT DETERMINISTIC STATE ACTION
+Any message with msg.term >
+self.term
+Adopt msg.term, clear voted_for, persist state, become Follower
+Append with msg.term <
+self.term
+Refuse and return self.term
+Append with missing
+previous_sequence
+Refuse and return self.last_sequence()
+Append with mismatched
+previous_term
+Refuse and return msg.previous_sequence - 1
+Valid Append Skip equal entries, truncate first diverging uncommitted suffix, batch-append
+remainder, apply up to committed
+RequestVote Grant and persist vote iff term matches, vote is free, and candidate log is at least as
+fresh
+Election timeout elapses Increment term, persist self-vote, broadcast RequestVote
+Majority of votes collected Become Leader, append term marker, broadcast Append
+Timing Parameters
+PARAMETER VALUE
+Logical clock tick 100 ms
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/src/main.rs
+kvraft/src/main.rs
+PARAMETER VALUE
+Leader heartbeat interval 1 tick (100 ms)
+Election timeout range 10 to 19 ticks (1.0 s to 1.9 s)
+Client write commit timeout 1 s
+4.9Implementing kvraft
+Listing 4.30 declares the imports of kvraft/src/main.rs , and Listing 4.31 defines the symmetric CLI options ( --id , --
+listen , --replication , --peer <id>=<url> , --data , --no-sync ).
+Listing 4.30 Imports of kvraft/src/main.rs .
+Listing 4.31 Symmetric node CLI arguments in kvraft/src/main.rs .
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use clap::Parser;
+use kv::{Change, Condition};
+use kvd::api::{ApiError, MAX_VALUE, etag, valid_key, version_header, write_condition};
+use raft::{Member, NodeId, Role};
+use serde::Serialize;
+use tokio::net::TcpListener;
+use tonic::transport::Server;
+use crate::node::Node;
+use crate::rpc::{ElectionServer, ReplicationServer, Service};
+/// Reads `2=http://127.0.0.1:7102` as member 2 at that address.
+fn parse_peer(text: &str) -> Result<(NodeId, String), String> {
+let (id, address) = text
+.split_once('=')
+.ok_or("a peer is written as id=address")?;
+let Ok(id) = id.parse() else {
+return Err("the id of a peer is a number".to_owned());
+};
+Ok((id, address.to_owned()))
+}
+#[derive(Parser)]
+struct Options {
+/// The id of this member, a number that no other member has.
+#[arg(long)]
+id: NodeId,
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/src/rpc.rs
+Protobuf
+Raft
+kvraft/src/rpc.rs
+Listing 4.32 lists the imports of kvraft/src/rpc.rs , Listing 4.33 converts between generated Protobuf structs and
+raft::Message variants, and Listing 4.34 implements both the Replication and Election gRPC server traits by
+forwarding each incoming RPC directly to Node::answer .
+Listing 4.32 Imports of kvraft/src/rpc.rs .
+Listing 4.33 -to- message conversions in kvraft/src/rpc.rs .
+/// The address of the HTTP API.
+#[arg(long, default_value = "127.0.0.1:7001")]
+listen: SocketAddr,
+/// The address on which this member accepts messages from the others.
+#[arg(long, default_value = "127.0.0.1:7101")]
+replication: SocketAddr,
+/// Another member and its replication address, as id=address.
+#[arg(long = "peer", value_parser = parse_peer)]
+peers: Vec<(NodeId, String)>,
+#[arg(long, default_value = "data")]
+data: PathBuf,
+/// Respond without waiting for the disk.
+#[arg(long)]
+no_sync: bool,
+}
+use std::sync::Arc;
+use kv::{Change, Record};
+use raft::{AppendAnswer, AppendRequest, Message, NodeId, VoteAnswer, VoteRequest};
+use tonic::{Request, Response, Status};
+use crate::node::Node;
+fn record_to_proto(record: &Record) -> proto::Record {
+let change = match record.change.clone() {
+Change::Put { key, value } => proto::record::Change::Put(proto::Put { key, value }),
+Change::Delete { key } => proto::record::Change::Delete(proto::Delete { key }),
+};
+proto::Record {
+sequence: record.sequence,
+change: Some(change),
+}
+}
+fn record_from_proto(record: proto::Record) -> Result<Record, Status> {
+let change = match record.change {
+Some(proto::record::Change::Put(put)) => Change::Put {
+key: put.key,
+value: put.value,
+},
+Some(proto::record::Change::Delete(delete)) => Change::Delete { key: delete.key },
+None => return Err(Status::invalid_argument("a record without a change")),
+};
+Ok(Record {
+sequence: record.sequence,
+change,
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+})
+}
+impl From<AppendRequest> for proto::AppendRequest {
+fn from(request: AppendRequest) -> Self {
+proto::AppendRequest {
+shard: 0,
+term: request.term,
+previous_sequence: request.previous_sequence,
+records: request
+.records
+.iter()
+.map(record_to_proto)
+.collect(),
+committed_sequence: request.committed_sequence,
+previous_term: request.previous_term,
+leader: request.leader,
+}
+}
+}
+impl TryFrom<proto::AppendRequest> for AppendRequest {
+type Error = Status;
+fn try_from(request: proto::AppendRequest) -> Result<Self, Status> {
+Ok(AppendRequest {
+term: request.term,
+leader: request.leader,
+previous_sequence: request.previous_sequence,
+previous_term: request.previous_term,
+records: request
+.records
+.into_iter()
+.map(record_from_proto)
+.collect::<Result<_, _>>()?,
+committed_sequence: request.committed_sequence,
+})
+}
+}
+impl From<VoteRequest> for proto::VoteRequest {
+fn from(request: VoteRequest) -> Self {
+proto::VoteRequest {
+term: request.term,
+candidate: request.candidate,
+last_sequence: request.last_sequence,
+last_term: request.last_term,
+}
+}
+}
+/// The answer of member `from` to an `Append` call, as a message.
+pub fn appended(from: NodeId, answer: proto::AppendResponse) -> Message {
+Message::Appended(AppendAnswer {
+term: answer.term,
+from,
+appended: answer.appended,
+last_sequence: answer.last_sequence,
+})
+}
+/// The answer of member `from` to a `RequestVote` call, as a message.
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/src/rpc.rs
+Listing 4.34 Server implementations for Append and RequestVote in kvraft/src/rpc.rs .
+pub fn voted(from: NodeId, answer: proto::VoteResponse) -> Message {
+Message::Voted(VoteAnswer {
+term: answer.term,
+from,
+granted: answer.granted,
+})
+}
+/// The server side of both services. Each call is one message for the
+/// member, and the member's answer is the response of the call.
+pub struct Service {
+pub node: Arc<Node>,
+}
+#[tonic::async_trait]
+impl Replication for Service {
+async fn append(
+&self,
+request: Request<proto::AppendRequest>,
+) -> Result<Response<proto::AppendResponse>, Status> {
+let request = AppendRequest::try_from(request.into_inner())?;
+let answer = self
+.node
+.answer(Message::Append(request))
+.map_err(|error| Status::unavailable(error.to_string()))?;
+let Message::Appended(answer) = answer else {
+return Err(Status::internal(
+"the member answered with another kind of message",
+));
+};
+Ok(Response::new(proto::AppendResponse {
+term: answer.term,
+appended: answer.appended,
+last_sequence: answer.last_sequence,
+}))
+}
+}
+#[tonic::async_trait]
+impl Election for Service {
+async fn request_vote(
+&self,
+request: Request<proto::VoteRequest>,
+) -> Result<Response<proto::VoteResponse>, Status> {
+let request = request.into_inner();
+let request = VoteRequest {
+term: request.term,
+candidate: request.candidate,
+last_sequence: request.last_sequence,
+last_term: request.last_term,
+};
+let answer = self
+.node
+.answer(Message::Vote(request))
+.map_err(|error| Status::unavailable(error.to_string()))?;
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/src/node.rs
+Driving the Pure State Machine ( kvraft/src/node.rs )
+Figure 4-8 illustrates the asynchronous event loop surrounding Mutex<Member> : the 100 ms clock task, incoming gRPC
+handlers, and client HTTP handlers all invoke Member under a brief lock, collect the returned outbound Envelope vector,
+release the lock, and spawn concurrent 500 ms -bounded gRPC tasks whose replies feed back into Member::handle .
+Figure 4-8. AsynchronousEventLoopDriving raft::Memberinkvraft.
+Clock Task
+100 ms tick loop
+HTTP Handlers
+Client PUT / GET
+Mutex<Member>
+Pure state machine
+Step tick / write / reply
+Produce Vec<Envelope>
+Drop Mutex before I/O
+Zero network waits inside lock
+ConcurrentgRPC Dispatch
+Spawned tasks outside the Mutex
+One task per Envelope
+500 ms RPC timeout bound
+Parallel RequestVote / Append
+Slow peers cannot block the lock
+Peer Raft Nodes (gRPC)
+Persist state & return replies
+Feed Replies Back
+Lock Mutex & wake HTTP
+Wake HTTP
+1
+2
+3
+Envelopes
+4 500 ms RPC
+5
+Replies
+6 Apply reply
+Solid: Lock-free I/O handoff cycle (1 -> 6) Dashed: Watch notification to HTTP client
+raft::Member performs zero network I/O under the Mutex: it returns
+outbound Envelope messages and releases the lock immediately.
+Concurrent 500 ms-bounded gRPC tasks deliver envelopes to peers and feed replies back into the state machine.
+Figure 4-8 Asynchronous event loop connecting raft::Member to the logical clock, gRPC peers, and HTTP handlers.
+Listing 4.35 declares the imports of kvraft/src/node.rs , and Listing 4.36 defines the shared Node state and typed
+NodeError variants (including NotLeader(Option<u64>) so followers can report the current leader ID).
+Listing 4.35 Imports of kvraft/src/node.rs .
+let Message::Voted(answer) = answer else {
+return Err(Status::internal(
+"the member answered with another kind of message",
+));
+};
+Ok(Response::new(proto::VoteResponse {
+term: answer.term,
+granted: answer.granted,
+}))
+}
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/src/node.rs
+Listing 4.36 Shared Node concurrency wrapper and error types in kvraft/src/node.rs .
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+use kv::{Change, Condition, Entry, Written};
+use kvd::api::ApiError;
+use parking_lot::Mutex;
+use raft::{Member, Message, NodeId, Outgoing, Role};
+use tokio::sync::watch;
+use tokio::task;
+use tokio::time::{interval, timeout};
+use tonic::transport::{Channel, Endpoint};
+use crate::rpc::{ElectionClient, ReplicationClient, appended, proto, voted};
+/// The length of a tick of the member's clock.
+pub const TICK: Duration = Duration::from_millis(100);
+/// How long a member waits for the answer to one message.
+const ANSWER: Duration = Duration::from_millis(500);
+/// How long a write waits for its record to be committed.
+const COMMIT: Duration = Duration::from_secs(1);
+pub struct Node {
+pub member: Mutex<Member>,
+/// A connection to each of the other members.
+peers: BTreeMap<NodeId, Channel>,
+/// Held by the write that is in progress.
+turn: tokio::sync::Mutex<()>,
+/// The committed sequence, for writes that wait for it to advance.
+committed: watch::Sender<u64>,
+}
+impl Node {
+pub fn new(
+member: Member,
+addresses: BTreeMap<NodeId, String>,
+) -> Result<Arc<Node>, tonic::transport::Error> {
+let mut peers = BTreeMap::new();
+for (id, address) in addresses {
+peers.insert(
+id,
+Endpoint::from_shared(address)?
+.connect_timeout(ANSWER)
+.connect_lazy(),
+);
+}
+Ok(Arc::new(Node {
+member: Mutex::new(member),
+peers,
+turn: tokio::sync::Mutex::new(()),
+committed: watch::Sender::new(0),
+}))
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/src/node.rs
+kvraft/src/node.rs
+Listing 4.37 implements with_member , the single choke point into Mutex<Member> . It runs the supplied closure inside
+block_in_place (since Member may flush kv.log or state ) and unconditionally publishes member.committed() on the
+watch channel before returning, guaranteeing no commit advance ever misses a waiting writer.
+Listing 4.37 Serialized state-machine entry point with_member in kvraft/src/node.rs .
+Listing 4.38 implements dispatch , send , and deliver . Each outbound Envelope runs in its own Tokio task with a 500
+ms deadline; dropped or timed-out RPCs require no explicit retry queue because the next 100 ms tick re-emits fresh
+messages automatically. Listing 4.39 implements the 100 ms run_clock driver and the gRPC answer entry point.
+Listing 4.38 Concurrent message dispatch and reply delivery in kvraft/src/node.rs .
+}
+}
+impl Node {
+/// Runs one operation on the member and publishes the committed
+/// sequence. The member waits for the disk, so the operation runs where
+/// blocking is allowed.
+fn with_member<T>(&self, operation: impl FnOnce(&mut Member) -> T) -> T {
+task::block_in_place(|| {
+let mut member = self.member.lock();
+let result = operation(&mut member);
+self.committed
+.send_replace(member.committed());
+result
+})
+}
+}
+impl Node {
+/// Sends each message in a task of its own, so that a member that does
+/// not answer delays nothing else.
+fn dispatch(self: &Arc<Node>, messages: Vec<Outgoing>) {
+for message in messages {
+tokio::spawn(Arc::clone(self).send(message));
+}
+}
+/// Carries one request to a member and gives the answer to this member.
+async fn send(self: Arc<Node>, outgoing: Outgoing) {
+let Some(channel) = self
+.peers
+.get(&outgoing.to)
+.cloned()
+else {
+return;
+};
+let answer = match outgoing.message {
+Message::Append(request) => {
+let call = async move {
+ReplicationClient::new(channel)
+.append(proto::AppendRequest::from(request))
+.await
+};
+timeout(ANSWER, call)
+.await
+.ok()
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+gRPC
+kvraft/src/node.rs
+Listing 4.39 Logical clock loop and incoming request handler in kvraft/src/node.rs .
+.and_then(Result::ok)
+.map(|answer| appended(outgoing.to, answer.into_inner()))
+}
+Message::Vote(request) => {
+let call = async move {
+ElectionClient::new(channel)
+.request_vote(proto::VoteRequest::from(request))
+.await
+};
+timeout(ANSWER, call)
+.await
+.ok()
+.and_then(Result::ok)
+.map(|answer| voted(outgoing.to, answer.into_inner()))
+}
+// An answer travels as the response of the call that asked.
+Message::Appended(..) | Message::Voted(..) => None,
+};
+if let Some(answer) = answer {
+self.deliver(answer);
+}
+}
+/// Gives the member a message and sends what the member returns.
+fn deliver(self: &Arc<Node>, message: Message) {
+match self.with_member(|member| member.handle(message)) {
+Ok(messages) => self.dispatch(messages),
+Err(error) => eprintln!("the member could not process a message: {error}"),
+}
+}
+}
+impl Node {
+/// The member's answer to a request that arrived over gRPC.
+pub fn answer(&self, request: Message) -> io::Result<Message> {
+let mut messages = self.with_member(|member| member.handle(request))?;
+messages
+.pop()
+.map(|outgoing| outgoing.message)
+.ok_or_else(|| io::Error::other("the member gave no answer"))
+}
+/// Advances the member's clock, for as long as the node runs.
+pub async fn run_clock(self: Arc<Node>) {
+let mut ticks = interval(TICK);
+loop {
+ticks.tick().await;
+match self.with_member(Member::tick) {
+Ok(messages) => self.dispatch(messages),
+Err(error) => eprintln!("the member could not advance its clock: {error}"),
+}
+}
+}
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/src/node.rs
+Listing 4.40 implements Node::write , Node::get , and Node::list . Notice one crucial post-wait check added over
+Chapter 3: after committed reaches seq , the write handler re-checks that this node still leads the exact term in which
+propose appended the record. If leadership changed while the write was waiting, a successor leader might have
+overwritten the uncommitted slot at seq with a different record and committed it; returning 503 prevents acknowledging
+a displaced write.
+Listing 4.40 Term-verified write path and guarded read path in kvraft/src/node.rs .
+impl Node {
+fn not_leader(member: &Member) -> ApiError {
+match member.leader() {
+Some(leader) => ApiError::Misdirected(format!("the leader is member {leader}")),
+None => ApiError::NoLeader,
+}
+}
+/// A write on the leader. It is acknowledged when its record is
+/// committed and this member has led the same term throughout.
+pub async fn write(
+self: &Arc<Node>,
+change: Change,
+condition: Condition,
+) -> Result<Written, ApiError> {
+let turn = self.turn.lock().await;
+let last = {
+let member = self.member.lock();
+if member.role() != Role::Leader {
+return Err(Node::not_leader(&member));
+}
+member.last_sequence()
+};
+self.wait_for(last).await?;
+let (written, term, messages) = self.with_member(|member| {
+if !member.is_settled() {
+return Err(Node::not_leader(member));
+}
+let created = match &change {
+Change::Put { key, .. } | Change::Delete { key } => member.get(key).is_none(),
+};
+let version = member.propose(change, condition)?;
+Ok((
+Written { version, created },
+member.term(),
+member.replicate(),
+))
+})?;
+self.dispatch(messages);
+self.wait_for(written.version)
+.await?;
+drop(turn);
+// A member that lost the leadership while it waited may hold another
+// leader's record at this sequence.
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/src/main.rs
+Listing 4.41 wires the HTTP endpoints ( PUT , DELETE , GET , /v1/keys , /healthz ), returning 421 Misdirected Request
+with the known leader ID ( the leader is member N ) whenever a non-leader receives client traffic. Listing 4.42 bootstraps
+the gRPC server, 100 ms clock task, and axum HTTP listener.
+Listing 4.41 HTTP handlers and /healthz endpoint in kvraft/src/main.rs .
+let member = self.member.lock();
+if member.role() == Role::Leader && member.term() == term {
+Ok(written)
+} else {
+Err(ApiError::Unavailable(
+"the leadership changed before the record was committed".into(),
+))
+}
+}
+async fn wait_for(&self, sequence: u64) -> Result<(), ApiError> {
+let mut committed = self.committed.subscribe();
+let reached = committed.wait_for(|&committed| committed >= sequence);
+let in_time = timeout(COMMIT, reached)
+.await
+.is_ok_and(|reached| reached.is_ok());
+if in_time {
+Ok(())
+} else {
+Err(ApiError::Unavailable(format!(
+"record {sequence} is not on a majority of the members"
+)))
+}
+}
+pub fn get(&self, key: &str) -> Result<Entry, ApiError> {
+let member = self.member.lock();
+if member.role() != Role::Leader {
+return Err(Node::not_leader(&member));
+}
+if !member.can_read() {
+return Err(ApiError::Unavailable(
+"this leader cannot confirm that it still leads".into(),
+));
+}
+member
+.get(key)
+.cloned()
+.ok_or(ApiError::NotFound)
+}
+}
+async fn put_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+body: Bytes,
+) -> Result<Response, ApiError> {
+valid_key(&key)?;
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+let condition = write_condition(&headers)?;
+let written = node
+.write(
+Change::Put {
+key,
+value: body.to_vec(),
+},
+condition,
+)
+.await?;
+let status = if written.created {
+StatusCode::CREATED
+} else {
+StatusCode::NO_CONTENT
+};
+Ok((status, [(ETAG, etag(written.version))]).into_response())
+}
+async fn delete_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+valid_key(&key)?;
+let condition = write_condition(&headers)?;
+node.write(Change::Delete { key }, condition)
+.await?;
+Ok(StatusCode::NO_CONTENT)
+}
+async fn get_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<Response, ApiError> {
+valid_key(&key)?;
+let cached = version_header(&headers, IF_NONE_MATCH)?;
+let entry = node.get(&key)?;
+let tag = [(ETAG, etag(entry.version))];
+if cached == Some(Condition::Version(entry.version)) {
+return Ok((StatusCode::NOT_MODIFIED, tag).into_response());
+}
+Ok((
+tag,
+[(CONTENT_TYPE, "application/octet-stream")],
+entry.value,
+)
+.into_response())
+}
+#[derive(Serialize)]
+struct Health {
+id: NodeId,
+role: &'static str,
+term: u64,
+/// The leader of the term, when this member knows it.
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/src/main.rs
+Listing 4.42 Node bootstrap in kvraft/src/main.rs .
+leader: Option<NodeId>,
+last_sequence: u64,
+committed: u64,
+}
+async fn health(State(node): State<Arc<Node>>) -> Json<Health> {
+let member = node.member.lock();
+let role = match member.role() {
+Role::Leader => "leader",
+Role::Candidate => "candidate",
+Role::Follower => "follower",
+};
+Json(Health {
+id: member.id(),
+role,
+term: member.term(),
+leader: member.leader(),
+last_sequence: member.last_sequence(),
+committed: member.committed(),
+})
+}
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+let options = Options::parse();
+let peers: BTreeMap<NodeId, String> = options.peers.into_iter().collect();
+let member = Member::open(
+&options.data,
+options.id,
+peers.keys().copied().collect(),
+!options.no_sync,
+)?;
+println!(
+"member {}, term {}, log ends at {}",
+member.id(),
+member.term(),
+member.last_sequence()
+);
+let node = Node::new(member, peers)?;
+let replication = ReplicationServer::new(Service {
+node: Arc::clone(&node),
+});
+let election = ElectionServer::new(Service {
+node: Arc::clone(&node),
+});
+tokio::spawn(
+Server::builder()
+.add_service(replication)
+.add_service(election)
+.serve(options.replication),
+);
+tokio::spawn(Arc::clone(&node).run_clock());
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+probe/src/main.rs
+4.10LiveThree-NodeConsensusExperiments
+Starting three symmetric kvraft instances with zero leader configuration triggers automatic election within two seconds
+(member 3 wins term 1, appending the term-1 marker at sequence 1 , so the first client PUT receives ETag: "2" ):
+Measuring Failover Pause Under Continuous Load ( probe )
+To measure real write unavailability when a leader crashes, we build probe , a continuous load client that rotates across all
+three shard endpoints upon receiving 421 , 503 , or connection errors, recording every acknowledged key and the
+maximum inter-acknowledgement gap. Listing 4.43 declares the imports of probe/src/main.rs , and Listing 4.44
+implements the continuous probing loop.
+Listing 4.43 Imports of probe/src/main.rs .
+let routes = Router::new()
+.route(
+"/v1/keys/{key}",
+get(get_key)
+.put(put_key)
+.delete(delete_key),
+)
+.route("/healthz", get(health))
+.layer(DefaultBodyLimit::max(MAX_VALUE))
+.with_state(node);
+let listener = TcpListener::bind(options.listen).await?;
+println!("listening on {}", listener.local_addr()?);
+axum::serve(listener, routes).await?;
+Ok(())
+}
+$ ./target/release/kvraft --id 1 --listen 127.0.0.1:7001 --replication 127.0.0.1:7101 --data /var/tmp/m1 \
+--peer 2=http://127.0.0.1:7102 --peer 3=http://127.0.0.1:7103 &
+member 1, term 0, log ends at 0
+listening on 127.0.0.1:7001
+$ ./target/release/kvraft --id 2 --listen 127.0.0.1:7002 --replication 127.0.0.1:7102 --data /var/tmp/m2 \
+--peer 1=http://127.0.0.1:7101 --peer 3=http://127.0.0.1:7103 &
+$ ./target/release/kvraft --id 3 --listen 127.0.0.1:7003 --replication 127.0.0.1:7103 --data /var/tmp/m3 \
+--peer 1=http://127.0.0.1:7101 --peer 2=http://127.0.0.1:7102 &
+$ for port in 7001 7002 7003; do curl http://127.0.0.1:$port/healthz; echo; done
+{"id":1,"role":"follower","term":1,"leader":3,"last_sequence":1,"committed":1}
+{"id":2,"role":"follower","term":1,"leader":3,"last_sequence":1,"committed":1}
+{"id":3,"role":"leader","term":1,"leader":3,"last_sequence":1,"committed":1}
+$ curl -i -X PUT http://127.0.0.1:7003/v1/keys/user-1 --data-binary 'ada'
+HTTP/1.1 201 Created
+etag: "2"
+content-length: 0
+$ curl -i -X PUT http://127.0.0.1:7001/v1/keys/user-1 --data-binary 'x'
+HTTP/1.1 421 Misdirected Request
+content-type: application/problem+json
+content-length: 116
+{"type":"/problems/not-leader","title":"This node is not the leader","status":421,"detail":"the leader is
+member 3"}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+probe/src/main.rs
+Listing 4.44 Continuous availability probe measuring failover pause in probe/src/main.rs .
+use std::error::Error;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+use clap::Parser;
+use ureq::Agent;
+fn main() -> Result<(), Box<dyn Error>> {
+let options = Options::parse();
+let agent: Agent = Agent::config_builder()
+.timeout_global(Some(Duration::from_secs(2)))
+.build()
+.into();
+let mut file = BufWriter::new(File::create(&options.acked)?);
+let started = Instant::now();
+let (mut server, mut number, mut refused) = (0, 1, 0);
+let (mut last_success, mut longest, mut longest_at) = (started, Duration::ZERO, Duration::ZERO);
+while started.elapsed() < Duration::from_secs(options.seconds) {
+let key = format!("key-{number:06}");
+let address = format!("{}/v1/keys/{key}", options.servers[server]);
+if agent
+.put(&address)
+.send(format!("value of {key}"))
+.is_err()
+{
+// This node did not accept the write. Try the next one.
+refused += 1;
+server = (server + 1) % options.servers.len();
+thread::sleep(Duration::from_millis(20));
+continue;
+}
+let pause = last_success.elapsed();
+if pause > longest {
+(longest, longest_at) = (pause, started.elapsed());
+}
+last_success = Instant::now();
+writeln!(file, "{key}")?;
+number += 1;
+}
+file.flush()?;
+println!(
+"{} writes acknowledged in {} seconds, {refused} attempts refused",
+number - 1,
+options.seconds
+);
+println!(
+"the longest pause between 2 acknowledged writes was {:.2} s, ending {:.1} s after the start",
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+Killing leader member 3 with SIGKILL six seconds into a 20-second probe run yields automatic recovery in 1.05 s with
+zero lost writes (Figure 4-9):
+Figure 4-9. Empirical 20-Second Continuous Write Probe Across Leader Failover.
+Continuous Client Write Timeline (0.0 s to 20.0 s)
+Three-node Raft shard sustaining write traffic through an abrupt leader SIGKILL
+Leader A Active
+Continuous PUTs
+New Leader B Active
+Writes resume seamlessly · 0 lost acknowledgments
+Leader killed (6.0 s) New leader elected (7.1 s)
+1.05 s max pause
+0 s 2 s 4 s 6 s 8 s 10 s 12 s 14 s 16 s 18 s 20 s
+Leader Killed
+t = 6.0 s (SIGKILL)
+Max Write Pause
+1.05 s (6.0 s -> 7.1 s)
+Verified Writes
+1,443 / 1,443 intact
+When the leader is killed at 6.0 s, the remaining two nodes elect a replacement and resume writes by 7.1 s.
+All 1,443 acknowledged writes across the 20-second probe were
+verified present after failover with a 1.05 s maximum pause.
+Figure 4-9 Empirical 20-second failover timeline showing a 1.05 s election pause and zero lost writes.
+OBSERVED OUTPUT OPERATIONAL SIGNIFICANCE
+member 1: leader, term 2 Automated election promoted member 1 with zero operator intervention.
+longest.as_secs_f64(),
+longest_at.as_secs_f64()
+);
+Ok(())
+}
+$ ./target/release/probe --seconds 20 --acked acked.txt \
+--server http://127.0.0.1:7001 --server http://127.0.0.1:7002 --server http://127.0.0.1:7003 &
+$ sleep 6; kill -9 <pid of member 3, the leader>
+$ sleep 3; for port in 7001 7002 7003; do curl http://127.0.0.1:$port/healthz; echo; done
+{"id":1,"role":"leader","term":2,"leader":1,"last_sequence":610,"committed":609}
+{"id":2,"role":"follower","term":2,"leader":1,"last_sequence":611,"committed":610}
+curl: (7) Failed to connect to 127.0.0.1 port 7003
+1443 writes acknowledged in 20 seconds, 51 attempts refused
+the longest pause between 2 acknowledged writes was 1.05 s, ending 7.1 s after the start
+$ ./target/release/kvctl verify --server http://127.0.0.1:7001 --acked acked.txt
+1443 acknowledged, 1443 found, 0 missing
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+OBSERVED OUTPUT OPERATIONAL SIGNIFICANCE
+longest pause was 1.05 s Matches member 1ʼs 10-tick (1.0 s) election timeout plus one round of votes and term-
+marker commitment.
+51 attempts refused probe rotated across endpoints during the 1.05 s election window until discovering
+member 1.
+1443 acknowledged, 1443 found, 0
+missing
+Zero acknowledged writes were lost across the abrupt SIGKILL crash.
+Across a 24-node cluster, a 1.05 s single-node failover consumes roughly 0.04 s of our 1,296 s monthly availability
+error budget, satisfying Chapter 1ʼs 99.95% availability target.
+Former Leader Rejoining Intact and Minority Isolation
+Unlike Chapter 3, restarting the crashed former leader (member 3) with its data directory untouched succeeds cleanly:
+member 3 adopts term 2, repairs any divergent tail, catches up to sequence 1,447 , and matches both peers byte for
+byte:
+Finally, killing two members leaves member 1 isolated on the minority side of a partition. Member 1 loops as a candidate
+incrementing its term ( 6 , 8 ) while rejecting writes with 503 Service Unavailable ; once peers return, the shard
+immediately elects a leader in term 9 :
+4.11 Residual Limitations
+NO. CURRENT LIMITATION ENGINEERING CONSEQUENCE RESOLUTION
+0 An isolated candidate increments
+term on every election timeout.
+Upon reconnecting, its inflated term forces a
+healthy leader to step down and triggers an
+unnecessary election.
+Raft Pre-Vote extension (verify
+quorum reachability before
+incrementing term).
+$ ./target/release/kvraft --id 3 --listen 127.0.0.1:7003 --replication 127.0.0.1:7103 --data /var/tmp/m3 \
+--peer 1=http://127.0.0.1:7101 --peer 2=http://127.0.0.1:7102 &
+$ for port in 7001 7002 7003; do curl http://127.0.0.1:$port/healthz; echo; done
+{"id":1,"role":"leader","term":2,"leader":1,"last_sequence":1447,"committed":1447}
+{"id":2,"role":"follower","term":2,"leader":1,"last_sequence":1447,"committed":1447}
+{"id":3,"role":"follower","term":2,"leader":1,"last_sequence":1447,"committed":1447}
+$ cmp /var/tmp/m1/kv.log /var/tmp/m2/kv.log && cmp /var/tmp/m1/kv.log /var/tmp/m3/kv.log && echo identical
+identical
+$ cat /var/tmp/m1/state
+2 1
+$ kill -9 <pid of member 2, the leader> <pid of member 3>
+$ sleep 5; curl http://127.0.0.1:7001/healthz
+{"id":1,"role":"candidate","term":6,"leader":null,"last_sequence":1449,"committed":1449}
+$ curl -X PUT http://127.0.0.1:7001/v1/keys/alone --data-binary 'x'
+{"type":"/problems/store-unavailable","title":"The node cannot serve the request","status":503,"detail":"the
+shard has no leader at the moment"}
+$ sleep 3; curl http://127.0.0.1:7001/healthz
+{"id":1,"role":"candidate","term":8,"leader":null,"last_sequence":1449,"committed":1449}
+$ (members 2 and 3 are started again)
+$ sleep 4; for port in 7001 7002 7003; do curl http://127.0.0.1:$port/healthz; echo; done
+{"id":1,"role":"leader","term":9,"leader":1,"last_sequence":1450,"committed":1450}
+{"id":2,"role":"follower","term":9,"leader":1,"last_sequence":1450,"committed":1450}
+{"id":3,"role":"follower","term":9,"leader":1,"last_sequence":1450,"committed":1450}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raft/src/lib.rs
+NO. CURRENT LIMITATION ENGINEERING CONSEQUENCE RESOLUTION
+1 Cluster membership is static at
+process startup.
+Adding or replacing hosts requires restarting
+all members with updated --peer flags.
+Joint-consensus online
+reconfiguration (Chapter 1).
+2 Writes execute serially (~72
+writes/s single-shard).
+One unbatched write per replication round trip
+caps throughput.
+WAL group commit (Chapter 6).
+3 Every member holds all WAL
+records in memory without
+compaction.
+RAM footprint and restart replay time grow
+unboundedly.
+Periodic snapshotting and log
+compaction (Chapter 1).
+4 Clients must probe shard nodes
+directly to locate the active
+leader.
+probe absorbed 51 refusals discovering the
+new leader.
+Stateless consistent-hash request
+router (Chapter 5).
+5 Earlier-term commit restriction
+was not triggered by three-node
+random runs.
+Implemented in advance, yet untested by
+raftsim on 3 nodes.
+Dedicated five-node adversarial
+schedule reproducing Raft Figure
+8.
+4.12 Complete Source Listings
+Listings 4.45 through 4.51 present the complete source files for the raft library, raftsim , kvraft , and probe .
+Listing 4.45 presents the complete clock-free, network-free Raft consensus library in raft/src/lib.rs .
+Listing 4.45 Complete raft/src/lib.rs .
+//! A member of a shard that elects its own leader.
+//!
+//! A `Member` is a replica with a role. It follows the Raft algorithm: a
+//! follower that hears nothing from a leader stands for election, a
+//! candidate that receives the votes of a majority becomes the leader, and
+//! a leader replicates its log. The type does no I/O on the network and
+//! reads no clock. The caller delivers messages to `handle`, calls `tick`
+//! at a fixed interval, and sends the messages that both return.
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use kv::{Change, Condition, Entry, Log, Record, StoreError, apply, check};
+pub type NodeId = u32;
+/// Sent by a leader to a follower.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendRequest {
+pub term: u64,
+pub leader: NodeId,
+/// The sequence of the record that precedes `records`, and its term.
+pub previous_sequence: u64,
+pub previous_term: u64,
+pub records: Vec<Record>,
+pub committed_sequence: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendAnswer {
+pub term: u64,
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+pub from: NodeId,
+pub appended: bool,
+/// When appended: the last sequence that is known to match the leader's
+/// log. When refused: the sequence the leader should continue from.
+pub last_sequence: u64,
+}
+/// Sent by a candidate to every other member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoteRequest {
+pub term: u64,
+pub candidate: NodeId,
+/// The end of the candidate's log, and the term of its last record.
+pub last_sequence: u64,
+pub last_term: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoteAnswer {
+pub term: u64,
+pub from: NodeId,
+pub granted: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+Append(AppendRequest),
+Appended(AppendAnswer),
+Vote(VoteRequest),
+Voted(VoteAnswer),
+}
+/// A message and the member it is addressed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outgoing {
+pub to: NodeId,
+pub message: Message,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+Follower,
+Candidate,
+Leader,
+}
+/// The ticks a follower waits for a leader before it stands for election:
+/// 10 to 19, different for each member and each term, so that 2 members
+/// seldom stand at the same moment. A tick is 100 ms in the node.
+fn election_timeout(id: NodeId, term: u64) -> u64 {
+10 + (u64::from(id) * 7 + term * 3) % 10
+}
+/// What the leader knows about one follower.
+#[derive(Debug, Clone, Copy, Default)]
+struct Progress {
+/// The sequence after which the next message to the follower begins.
+next: u64,
+/// The last sequence the follower has confirmed to match.
+matched: u64,
+/// The tick at which the follower last answered.
+heard: u64,
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+}
+pub struct Member {
+id: NodeId,
+peers: Vec<NodeId>,
+directory: PathBuf,
+sync: bool,
+log: Log,
+/// Every record of the log. Record `n` is at index `n - 1`.
+records: Vec<Record>,
+/// The term in which each record was written.
+terms: Vec<u64>,
+entries: BTreeMap<String, Entry>,
+committed: u64,
+/// The current term, and the member this one voted for in it. Both are
+/// stored on disk before any answer that depends on them is sent.
+term: u64,
+voted_for: Option<NodeId>,
+role: Role,
+/// The leader of the current term, when this member knows it.
+leader: Option<NodeId>,
+votes: usize,
+progress: BTreeMap<NodeId, Progress>,
+/// Ticks since the member started, and the tick of the last message
+/// from a leader or the last vote granted.
+now: u64,
+quiet_since: u64,
+/// The records this member has removed from its log because they
+/// differed from a leader's.
+discarded: u64,
+}
+/// The key of a term marker. A client cannot write the empty key, so the
+/// log can use it for a record of its own: the first record a new leader
+/// appends, whose value is the leader's term.
+const MARKER: &str = "";
+fn marker(term: u64) -> Change {
+Change::Put {
+key: MARKER.to_owned(),
+value: term.to_le_bytes().to_vec(),
+}
+}
+/// The term a record starts, if it is a term marker.
+fn marked_term(record: &Record) -> Option<u64> {
+let Change::Put { key, value } = &record.change else {
+return None;
+};
+if key != MARKER {
+return None;
+}
+let term: [u8; 8] = value.as_slice().try_into().ok()?;
+Some(u64::from_le_bytes(term))
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+/// The term of each record: the term of the last marker at or before it.
+fn terms_of(records: &[Record], mut term: u64) -> Vec<u64> {
+let mut terms = Vec::with_capacity(records.len());
+for record in records {
+term = marked_term(record).unwrap_or(term);
+terms.push(term);
+}
+terms
+}
+impl Member {
+/// Opens the member in `directory`. It starts as a follower, with
+/// nothing applied, in the term it had reached before it stopped.
+pub fn open(
+directory: &Path,
+id: NodeId,
+peers: Vec<NodeId>,
+sync: bool,
+) -> io::Result<Member> {
+let (log, recovery) = Log::open(directory, sync)?;
+let (term, voted_for) = read_state(directory)?;
+let terms = terms_of(&recovery.records, 0);
+Ok(Member {
+id,
+peers,
+directory: directory.to_owned(),
+sync,
+log,
+records: recovery.records,
+terms,
+entries: BTreeMap::new(),
+committed: 0,
+term,
+voted_for,
+role: Role::Follower,
+leader: None,
+votes: 0,
+progress: BTreeMap::new(),
+now: 0,
+quiet_since: 0,
+discarded: 0,
+})
+}
+pub fn id(&self) -> NodeId {
+self.id
+}
+pub fn role(&self) -> Role {
+self.role
+}
+pub fn term(&self) -> u64 {
+self.term
+}
+pub fn leader(&self) -> Option<NodeId> {
+self.leader
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+pub fn last_sequence(&self) -> u64 {
+self.records.len() as u64
+}
+pub fn committed(&self) -> u64 {
+self.committed
+}
+pub fn records(&self) -> &[Record] {
+&self.records
+}
+pub fn discarded(&self) -> u64 {
+self.discarded
+}
+fn last_term(&self) -> u64 {
+self.terms
+.last()
+.copied()
+.unwrap_or(0)
+}
+/// The term of record `sequence`, or 0 for the position before the log.
+fn term_at(&self, sequence: u64) -> u64 {
+if sequence == 0 {
+0
+} else {
+self.terms[sequence as usize - 1]
+}
+}
+fn majority(&self) -> usize {
+let members = self.peers.len() + 1;
+members / 2 + 1
+}
+}
+const STATE_FILE: &str = "state";
+/// Reads the term and the vote. A member that has no state file has not
+/// voted and is in term 0.
+fn read_state(directory: &Path) -> io::Result<(u64, Option<NodeId>)> {
+let text = match fs::read_to_string(directory.join(STATE_FILE)) {
+Ok(text) => text,
+Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, None)),
+Err(error) => return Err(error),
+};
+let mut fields = text
+.split_whitespace()
+.map(str::parse::<u64>);
+let invalid = || io::Error::new(io::ErrorKind::InvalidData, "the state file is malformed");
+let term = fields
+.next()
+.and_then(Result::ok)
+.ok_or_else(invalid)?;
+let voted_for = fields
+.next()
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+.and_then(Result::ok)
+.map(|id| id as NodeId);
+Ok((term, voted_for))
+}
+impl Member {
+/// Stores the term and the vote. The new file replaces the old one in a
+/// single step, so a crash leaves one of the 2 and not a mixture.
+fn save_state(&self) -> io::Result<()> {
+let temporary = self.directory.join("state.new");
+let vote = self
+.voted_for
+.map_or(String::new(), |id| id.to_string());
+let mut file = File::create(&temporary)?;
+file.write_all(format!("{} {vote}\n", self.term).as_bytes())?;
+if self.sync {
+file.sync_all()?;
+}
+fs::rename(&temporary, self.directory.join(STATE_FILE))?;
+if self.sync {
+File::open(&self.directory)?.sync_all()?;
+}
+Ok(())
+}
+}
+impl Member {
+/// Applies the records up to `sequence` that are not applied yet. Term
+/// markers are records of the log and are not entries.
+fn commit(&mut self, sequence: u64) {
+let until = sequence.min(self.last_sequence());
+// A record that marks the start of a term changes no key.
+let changes: Vec<Record> = (self.committed..until)
+.map(|index| self.records[index as usize].clone())
+.filter(|record| marked_term(record).is_none())
+.collect();
+for record in changes {
+apply(&mut self.entries, record);
+}
+self.committed = self.committed.max(until);
+}
+/// The leader's commit rule. A record of an earlier term is not counted
+/// on its own: it becomes committed together with the first record of
+/// the leader's own term that a majority has stored.
+fn advance(&mut self) {
+let mut stored: Vec<u64> = self
+.progress
+.values()
+.map(|progress| progress.matched)
+.collect();
+stored.push(self.last_sequence());
+stored.sort_unstable_by(|a, b| b.cmp(a));
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+let on_majority = stored[self.majority() - 1];
+if on_majority > self.committed && self.term_at(on_majority) == self.term {
+self.commit(on_majority);
+}
+}
+}
+impl Member {
+/// Moves to a newer term as a follower. The vote of the old term does
+/// not carry over.
+fn step_down(&mut self, term: u64) -> io::Result<()> {
+if term > self.term {
+self.term = term;
+self.voted_for = None;
+self.save_state()?;
+}
+self.role = Role::Follower;
+self.leader = None;
+self.progress.clear();
+Ok(())
+}
+}
+impl Member {
+/// Stands for election in the next term.
+fn stand(&mut self) -> io::Result<Vec<Outgoing>> {
+self.term += 1;
+self.voted_for = Some(self.id);
+self.save_state()?;
+self.role = Role::Candidate;
+self.leader = None;
+self.votes = 1;
+self.quiet_since = self.now;
+let request = VoteRequest {
+term: self.term,
+candidate: self.id,
+last_sequence: self.last_sequence(),
+last_term: self.last_term(),
+};
+Ok(self
+.peers
+.iter()
+.map(|&to| Outgoing {
+to,
+message: Message::Vote(request),
+})
+.collect())
+}
+}
+impl Member {
+/// Becomes the leader of the current term. The first record of the term
+/// is its marker. When a majority has stored the marker, every earlier
+/// record is committed with it.
+fn lead(&mut self) -> io::Result<Vec<Outgoing>> {
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+self.role = Role::Leader;
+self.leader = Some(self.id);
+let next = self.last_sequence();
+self.progress = self
+.peers
+.iter()
+.map(|&peer| {
+(
+peer,
+Progress {
+next,
+matched: 0,
+heard: self.now,
+},
+)
+})
+.collect();
+let record = self.log.append(marker(self.term))?;
+self.records.push(record);
+self.terms.push(self.term);
+Ok(self.replicate())
+}
+}
+impl Member {
+/// Advances the member's clock by one tick. A leader sends every
+/// follower a message. A follower or a candidate that has waited for
+/// its election timeout stands for election.
+pub fn tick(&mut self) -> io::Result<Vec<Outgoing>> {
+self.now += 1;
+if self.role == Role::Leader {
+return Ok(self.replicate());
+}
+if self.now - self.quiet_since >= election_timeout(self.id, self.term) {
+return self.stand();
+}
+Ok(Vec::new())
+}
+/// A message for every follower: the records it lacks, or a heartbeat.
+pub fn replicate(&self) -> Vec<Outgoing> {
+self.peers
+.iter()
+.filter_map(|&peer| self.append_for(peer))
+.collect()
+}
+fn append_for(&self, peer: NodeId) -> Option<Outgoing> {
+let from = self
+.progress
+.get(&peer)?
+.next
+.min(self.last_sequence());
+let request = AppendRequest {
+term: self.term,
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+leader: self.id,
+previous_sequence: from,
+previous_term: self.term_at(from),
+records: self.records[from as usize..].to_vec(),
+committed_sequence: self.committed,
+};
+Some(Outgoing {
+to: peer,
+message: Message::Append(request),
+})
+}
+}
+impl Member {
+/// Processes a message and returns the messages to send in response.
+pub fn handle(&mut self, message: Message) -> io::Result<Vec<Outgoing>> {
+match message {
+Message::Append(request) => {
+let to = request.leader;
+let answer = self.on_append(request)?;
+Ok(vec![Outgoing {
+to,
+message: Message::Appended(answer),
+}])
+}
+Message::Vote(request) => {
+let to = request.candidate;
+let answer = self.on_vote(request)?;
+Ok(vec![Outgoing {
+to,
+message: Message::Voted(answer),
+}])
+}
+Message::Appended(answer) => self.on_appended(answer),
+Message::Voted(answer) => self.on_voted(answer),
+}
+}
+}
+impl Member {
+/// A member grants its vote once in a term, and only to a candidate
+/// whose log is at least as complete as its own.
+fn on_vote(&mut self, request: VoteRequest) -> io::Result<VoteAnswer> {
+if request.term > self.term {
+self.step_down(request.term)?;
+}
+let complete =
+(request.last_term, request.last_sequence) >= (self.last_term(), self.last_sequence());
+let free = self
+.voted_for
+.is_none_or(|id| id == request.candidate);
+let granted = request.term == self.term && complete && free;
+if granted {
+self.voted_for = Some(request.candidate);
+self.save_state()?;
+self.quiet_since = self.now;
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+Ok(VoteAnswer {
+term: self.term,
+from: self.id,
+granted,
+})
+}
+fn on_voted(&mut self, answer: VoteAnswer) -> io::Result<Vec<Outgoing>> {
+if answer.term > self.term {
+self.step_down(answer.term)?;
+return Ok(Vec::new());
+}
+if self.role != Role::Candidate || answer.term != self.term || !answer.granted {
+return Ok(Vec::new());
+}
+self.votes += 1;
+if self.votes >= self.majority() {
+self.lead()
+} else {
+Ok(Vec::new())
+}
+}
+}
+impl Member {
+fn on_append(&mut self, request: AppendRequest) -> io::Result<AppendAnswer> {
+let refuse = |member: &Member, last_sequence| AppendAnswer {
+term: member.term,
+from: member.id,
+appended: false,
+last_sequence,
+};
+if request.term < self.term {
+return Ok(refuse(self, self.last_sequence()));
+}
+// A message of the current term or a newer one comes from the leader.
+self.step_down(request.term)?;
+self.leader = Some(request.leader);
+self.quiet_since = self.now;
+if request.previous_sequence > self.last_sequence() {
+return Ok(refuse(self, self.last_sequence()));
+}
+if self.term_at(request.previous_sequence) != request.previous_term {
+return Ok(refuse(self, request.previous_sequence - 1));
+}
+let matched = request.previous_sequence + request.records.len() as u64;
+self.store(
+request.previous_sequence,
+request.previous_term,
+request.records,
+)?;
+self.commit(
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+request
+.committed_sequence
+.min(matched),
+);
+Ok(AppendAnswer {
+term: self.term,
+from: self.id,
+appended: true,
+last_sequence: matched,
+})
+}
+}
+impl Member {
+/// Makes the log equal to the leader's from `previous` onward: records
+/// the member already has are skipped, a record that differs is removed
+/// together with everything after it, and the rest is appended.
+fn store(&mut self, previous: u64, previous_term: u64, records: Vec<Record>) -> io::Result<()> {
+let terms = terms_of(&records, previous_term);
+let mut fresh = 0;
+for (index, record) in records.iter().enumerate() {
+let sequence = previous + index as u64 + 1;
+if sequence > self.last_sequence() {
+break;
+}
+if self.term_at(sequence) != terms[index]
+|| &self.records[sequence as usize - 1] != record
+{
+self.truncate(sequence - 1)?;
+break;
+}
+fresh = index + 1;
+}
+if fresh < records.len() {
+self.log
+.append_records(&records[fresh..])?;
+self.records
+.extend_from_slice(&records[fresh..]);
+self.terms
+.extend_from_slice(&terms[fresh..]);
+}
+Ok(())
+}
+}
+impl Member {
+/// Removes the records after `keep`. Only records that are not
+/// committed can differ from the leader's, so none of them is applied.
+fn truncate(&mut self, keep: u64) -> io::Result<()> {
+if keep < self.committed {
+return Err(io::Error::other(format!(
+"record {} is committed and differs from the leader's",
+keep + 1
+)));
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+}
+let length: usize = self.records[..keep as usize]
+.iter()
+.map(|record| record.encode().len())
+.sum();
+self.discarded += self.last_sequence() - keep;
+self.log
+.truncate(keep, length as u64)?;
+self.records.truncate(keep as usize);
+self.terms.truncate(keep as usize);
+Ok(())
+}
+}
+impl Member {
+fn on_appended(&mut self, answer: AppendAnswer) -> io::Result<Vec<Outgoing>> {
+if answer.term > self.term {
+self.step_down(answer.term)?;
+return Ok(Vec::new());
+}
+if self.role != Role::Leader || answer.term != self.term {
+return Ok(Vec::new());
+}
+let now = self.now;
+let Some(progress) = self.progress.get_mut(&answer.from) else {
+return Ok(Vec::new());
+};
+progress.heard = now;
+progress.next = answer.last_sequence;
+if answer.appended {
+progress.matched = progress
+.matched
+.max(answer.last_sequence);
+}
+let behind = !answer.appended || answer.last_sequence < self.last_sequence();
+self.advance();
+Ok(if behind {
+self.append_for(answer.from)
+.into_iter()
+.collect()
+} else {
+Vec::new()
+})
+}
+}
+impl Member {
+/// Whether this member is the leader and every record of its log is
+/// committed, so that it can accept a write.
+pub fn is_settled(&self) -> bool {
+self.role == Role::Leader && self.committed == self.last_sequence()
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+raftsim/src/main.rs
+Listing 4.46 presents the complete deterministic Raft fault simulator in raftsim/src/main.rs .
+Listing 4.46 Complete raftsim/src/main.rs .
+/// Checks the condition of a write and appends its record to the log.
+/// The caller sends the messages of `replicate` afterwards.
+pub fn propose(&mut self, change: Change, condition: Condition) -> Result<u64, StoreError> {
+let key = match &change {
+Change::Put { key, .. } | Change::Delete { key } => key,
+};
+let current = self
+.entries
+.get(key)
+.map(|entry| entry.version);
+if matches!(change, Change::Delete { .. }) && current.is_none() {
+return Err(StoreError::NotFound);
+}
+check(condition, current)?;
+let record = self.log.append(change)?;
+let sequence = record.sequence;
+self.records.push(record);
+self.terms.push(self.term);
+Ok(sequence)
+}
+/// Whether this member may answer a read: it is the leader, the marker
+/// of its term is committed, and a majority of the members, itself
+/// included, has answered within the last 10 ticks.
+pub fn can_read(&self) -> bool {
+let recent = self
+.progress
+.values()
+.filter(|progress| self.now - progress.heard < 10)
+.count();
+self.role == Role::Leader
+&& self.term_at(self.committed) == self.term
+&& recent + 1 >= self.majority()
+}
+pub fn get(&self, key: &str) -> Option<&Entry> {
+self.entries.get(key)
+}
+}
+//! Command raftsim runs 3 members in one process and decides itself when
+//! each clock ticks, which message arrives, which is lost, and which member
+//! crashes. It first walks through an election and the repair of a log,
+//! and then makes 200 runs of 600 random steps, checking after every step
+//! that no 2 members lead the same term and that no acknowledged write is
+//! missing.
+//!
+//! Run it from code/ with:
+//!
+//! cargo run --release -p raftsim
+use std::collections::BTreeMap;
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use kv::{Change, Condition};
+use raft::{Member, NodeId, Outgoing, Role};
+/// A generator of pseudo-random numbers. The same seed gives the same
+/// numbers, so a run that fails can be repeated exactly.
+struct Random(u64);
+impl Random {
+fn next(&mut self) -> u64 {
+self.0 ^= self.0 << 13;
+self.0 ^= self.0 >> 7;
+self.0 ^= self.0 << 17;
+self.0
+}
+/// A number below `bound`.
+fn below(&mut self, bound: usize) -> usize {
+(self.next() % bound as u64) as usize
+}
+}
+const MEMBERS: [NodeId; 3] = [1, 2, 3];
+/// A write that a leader has accepted and not yet committed.
+struct Pending {
+leader: NodeId,
+term: u64,
+sequence: u64,
+key: String,
+}
+struct Cluster {
+root: PathBuf,
+/// The members that are running. A crashed member is absent.
+up: BTreeMap<NodeId, Member>,
+/// The messages that are on their way.
+network: Vec<Outgoing>,
+pending: Vec<Pending>,
+/// The sequence and the key of every acknowledged write.
+acknowledged: Vec<(u64, String)>,
+/// The leader that was seen in each term.
+leaders: BTreeMap<u64, NodeId>,
+discarded: u64,
+writes: u64,
+}
+impl Cluster {
+fn open(root: &Path) -> Result<Cluster, Box<dyn Error>> {
+let mut cluster = Cluster {
+root: root.to_owned(),
+up: BTreeMap::new(),
+network: Vec::new(),
+pending: Vec::new(),
+acknowledged: Vec::new(),
+leaders: BTreeMap::new(),
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+discarded: 0,
+writes: 0,
+};
+for id in MEMBERS {
+cluster.start(id)?;
+}
+Ok(cluster)
+}
+fn start(&mut self, id: NodeId) -> Result<(), Box<dyn Error>> {
+let peers = MEMBERS
+.iter()
+.copied()
+.filter(|&peer| peer != id)
+.collect();
+let member = Member::open(
+&self
+.root
+.join(format!("member-{id}")),
+id,
+peers,
+false,
+)?;
+self.up.insert(id, member);
+Ok(())
+}
+/// Stops a member. Its files remain, and its memory is lost.
+fn crash(&mut self, id: NodeId) {
+if let Some(member) = self.up.remove(&id) {
+self.discarded += member.discarded();
+}
+}
+fn tick(&mut self, id: NodeId) -> Result<(), Box<dyn Error>> {
+if let Some(member) = self.up.get_mut(&id) {
+self.network.extend(member.tick()?);
+}
+self.check()
+}
+/// Delivers the message at `index`. A message for a member that is
+/// down is lost.
+fn deliver(&mut self, index: usize) -> Result<(), Box<dyn Error>> {
+let Outgoing { to, message } = self.network.remove(index);
+if let Some(member) = self.up.get_mut(&to) {
+self.network
+.extend(member.handle(message)?);
+}
+self.check()
+}
+/// Delivers one of the messages that are on their way, chosen at random.
+fn deliver_any(&mut self, random: &mut Random) -> Result<(), Box<dyn Error>> {
+if self.network.is_empty() {
+return Ok(());
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+}
+self.deliver(random.below(self.network.len()))
+}
+/// Loses one of the messages that are on their way.
+fn lose_any(&mut self, random: &mut Random) {
+if !self.network.is_empty() {
+self.network
+.remove(random.below(self.network.len()));
+}
+}
+/// Starts a member that is down.
+fn restart(&mut self, id: NodeId) -> Result<(), Box<dyn Error>> {
+if self.up.contains_key(&id) {
+return Ok(());
+}
+self.start(id)
+}
+/// Delivers messages until none is on its way.
+fn deliver_all(&mut self) -> Result<(), Box<dyn Error>> {
+while !self.network.is_empty() {
+self.deliver(0)?;
+}
+Ok(())
+}
+/// Sends a write to a leader that can accept one, if there is one.
+fn write(&mut self) -> Result<bool, Box<dyn Error>> {
+let Some(leader) = self
+.up
+.values_mut()
+.find(|member| member.is_settled())
+else {
+return Ok(false);
+};
+self.writes += 1;
+let key = format!("key-{}", self.writes);
+let change = Change::Put {
+key: key.clone(),
+value: b"1".to_vec(),
+};
+let sequence = leader.propose(change, Condition::Always)?;
+self.pending.push(Pending {
+leader: leader.id(),
+term: leader.term(),
+sequence,
+key,
+});
+self.network
+.extend(leader.replicate());
+Ok(true)
+}
+fn leader(&self) -> Option<&Member> {
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+self.up
+.values()
+.filter(|member| member.role() == Role::Leader)
+.max_by_key(|member| member.term())
+}
+}
+impl Cluster {
+/// The properties that must hold after every step.
+fn check(&mut self) -> Result<(), Box<dyn Error>> {
+// No 2 members lead the same term.
+for member in self
+.up
+.values()
+.filter(|member| member.role() == Role::Leader)
+{
+let first = *self
+.leaders
+.entry(member.term())
+.or_insert(member.id());
+if first != member.id() {
+return Err(format!(
+"members {first} and {} both lead term {}",
+member.id(),
+member.term()
+)
+.into());
+}
+}
+// A write is acknowledged when the leader that accepted it, still
+// leading the same term, has committed its record.
+let up = &self.up;
+let committed = |write: &Pending| {
+up.get(&write.leader)
+.is_some_and(|leader| {
+leader.role() == Role::Leader
+&& leader.term() == write.term
+&& leader.committed() >= write.sequence
+})
+};
+let (done, waiting): (Vec<Pending>, Vec<Pending>) = self
+.pending
+.drain(..)
+.partition(committed);
+self.acknowledged.extend(
+done.into_iter()
+.map(|write| (write.sequence, write.key)),
+);
+self.pending = waiting;
+// Every member that has committed the sequence of an acknowledged
+// write holds that write at that sequence.
+for (sequence, key) in &self.acknowledged {
+for member in self
+.up
+.values()
+.filter(|member| member.committed() >= *sequence)
+{
+let holds = matches!(&member.records()[*sequence as usize - 1].change, Change::Put { key:
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+held, .. } if held == key);
+if !holds {
+return Err(format!(
+"member {} lost the acknowledged write of {key}",
+member.id()
+)
+.into());
+}
+}
+}
+Ok(())
+}
+}
+fn show(cluster: &Cluster) -> String {
+let describe = |id: &NodeId| match cluster.up.get(id) {
+Some(member) => format!(
+"{id}: {:?} term {} log {}",
+member.role(),
+member.term(),
+member.last_sequence()
+),
+None => format!("{id}: down"),
+};
+MEMBERS
+.iter()
+.map(describe)
+.collect::<Vec<_>>()
+.join(" | ")
+}
+/// Ticks every running member, delivering all messages after each tick,
+/// until a member leads. It returns the number of ticks.
+fn elect(cluster: &mut Cluster) -> Result<u64, Box<dyn Error>> {
+let mut ticks = 0;
+while cluster
+.up
+.values()
+.all(|member| !member.is_settled())
+{
+ticks += 1;
+for id in MEMBERS {
+cluster.tick(id)?;
+}
+cluster.deliver_all()?;
+}
+Ok(ticks)
+}
+fn cases(root: &Path) -> Result<(), Box<dyn Error>> {
+let mut cluster = Cluster::open(root)?;
+println!("start: {}", show(&cluster));
+let ticks = elect(&mut cluster)?;
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+println!("after {ticks:2} ticks: {}", show(&cluster));
+for _ in 0..3 {
+cluster.write()?;
+cluster.deliver_all()?;
+}
+println!(
+"after 3 writes: {}, {} acknowledged",
+show(&cluster),
+cluster.acknowledged.len()
+);
+// The leader accepts a write and crashes before it sends the record.
+let old = cluster
+.leader()
+.map(Member::id)
+.ok_or("no leader")?;
+cluster.write()?;
+cluster.network.clear();
+cluster.crash(old);
+println!(
+"leader {old} appends record 5 and crashes: {}",
+show(&cluster)
+);
+let ticks = elect(&mut cluster)?;
+println!("after {ticks:2} ticks: {}", show(&cluster));
+cluster.write()?;
+cluster.deliver_all()?;
+println!(
+"after 1 write: {}, {} acknowledged",
+show(&cluster),
+cluster.acknowledged.len()
+);
+cluster.start(old)?;
+println!("member {old} returns: {}", show(&cluster));
+for _ in 0..2 {
+for id in MEMBERS {
+cluster.tick(id)?;
+}
+cluster.deliver_all()?;
+}
+let discarded = cluster
+.up
+.get(&old)
+.map_or(0, Member::discarded);
+println!("after 2 ticks: {}", show(&cluster));
+println!(
+"member {old} discarded {discarded} record that was never committed, and holds the leader's records
+in its place"
+);
+Ok(())
+}
+const RUNS: u64 = 200;
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+const STEPS: usize = 600;
+/// One run: random ticks, deliveries, losses, crashes, restarts and writes.
+fn run(root: &Path, seed: u64) -> Result<Cluster, Box<dyn Error>> {
+let mut cluster = Cluster::open(root)?;
+let mut random = Random(seed);
+for _ in 0..STEPS {
+let id = MEMBERS[random.below(MEMBERS.len())];
+match random.below(100) {
+0..40 => cluster.tick(id)?,
+40..82 => cluster.deliver_any(&mut random)?,
+82..87 => cluster.lose_any(&mut random),
+87..90 => cluster.crash(id),
+90..94 => cluster.restart(id)?,
+94.. => cluster.write().map(drop)?,
+}
+}
+recover(&mut cluster)?;
+Ok(cluster)
+}
+/// Ends the faults: every member runs and every message arrives. The
+/// members must then agree on a leader and on a log that holds every
+/// acknowledged write.
+fn recover(cluster: &mut Cluster) -> Result<(), Box<dyn Error>> {
+for id in MEMBERS {
+if !cluster.up.contains_key(&id) {
+cluster.start(id)?;
+}
+}
+let agreed = |cluster: &Cluster| {
+cluster
+.leader()
+.is_some_and(|leader| {
+leader.is_settled()
+&& cluster
+.up
+.values()
+.all(|member| member.records() == leader.records())
+})
+};
+for _ in 0..200 {
+if agreed(cluster) {
+break;
+}
+for id in MEMBERS {
+cluster.tick(id)?;
+}
+cluster.deliver_all()?;
+}
+if !agreed(cluster) {
+return Err("the members did not agree after the faults ended".into());
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+let leader = cluster
+.leader()
+.ok_or("the members have no leader after the faults ended")?;
+for (sequence, key) in &cluster.acknowledged {
+if leader
+.get(key)
+.is_none_or(|entry| entry.version != *sequence)
+{
+return Err(
+format!("the acknowledged write of {key} is missing after recovery").into(),
+);
+}
+}
+Ok(())
+}
+fn runs(root: &Path) -> Result<(), Box<dyn Error>> {
+let (mut leaders, mut acknowledged, mut discarded, mut most_terms) = (0, 0, 0, 0);
+for seed in 1..=RUNS {
+let directory = root.join(format!("run-{seed}"));
+let mut cluster = run(&directory, seed)?;
+for id in MEMBERS {
+cluster.crash(id);
+}
+leaders += cluster.leaders.len();
+acknowledged += cluster.acknowledged.len();
+discarded += cluster.discarded;
+most_terms = most_terms.max(
+cluster
+.leaders
+.keys()
+.next_back()
+.copied()
+.unwrap_or(0),
+);
+fs::remove_dir_all(&directory)?;
+}
+println!("{RUNS} runs of {STEPS} random steps:");
+println!(" {leaders} leaders were elected, and no term had 2 leaders");
+println!(" {acknowledged} writes were acknowledged, and every one was present after recovery");
+println!(
+" {discarded} uncommitted records were discarded by members whose log differed from a leader's"
+);
+println!(" the highest term reached in a run was {most_terms}");
+Ok(())
+}
+fn main() -> Result<(), Box<dyn Error>> {
+let root = env::temp_dir().join(format!("raftsim-{}", process::id()));
+let result = cases(&root.join("cases")).and_then(|()| runs(&root));
+fs::remove_dir_all(&root)?;
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/Cargo.toml
+kvraft/src/rpc.rs
+Listing 4.47 presents the package manifest and gRPC build configuration in kvraft/Cargo.toml .
+Listing 4.47 Complete kvraft/Cargo.toml .
+Listing 4.48 presents the complete Replication and Election gRPC service layer in kvraft/src/rpc.rs .
+Listing 4.48 Complete kvraft/src/rpc.rs .
+result
+}
+[package]
+name = "kvraft"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+kv.workspace = true
+kvd.workspace = true
+raft.workspace = true
+axum.workspace = true
+clap.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+[build-dependencies]
+tonic-prost-build.workspace = true
+//! The gRPC services of a member: the generated types, their conversion to
+//! the messages of the `raft` crate, and the server side of both calls.
+use std::sync::Arc;
+use kv::{Change, Record};
+use raft::{AppendAnswer, AppendRequest, Message, NodeId, VoteAnswer, VoteRequest};
+use tonic::{Request, Response, Status};
+use crate::node::Node;
+/// The types that `build.rs` generates from `proto/store.proto`. The schema
+/// also defines the ring, which this program does not use.
+#[allow(dead_code)]
+pub mod proto {
+tonic::include_proto!("store.v1");
+}
+pub use proto::election_client::ElectionClient;
+pub use proto::election_server::{Election, ElectionServer};
+pub use proto::replication_client::ReplicationClient;
+pub use proto::replication_server::{Replication, ReplicationServer};
+fn record_to_proto(record: &Record) -> proto::Record {
+let change = match record.change.clone() {
+Change::Put { key, value } => proto::record::Change::Put(proto::Put { key, value }),
+Change::Delete { key } => proto::record::Change::Delete(proto::Delete { key }),
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+};
+proto::Record {
+sequence: record.sequence,
+change: Some(change),
+}
+}
+fn record_from_proto(record: proto::Record) -> Result<Record, Status> {
+let change = match record.change {
+Some(proto::record::Change::Put(put)) => Change::Put {
+key: put.key,
+value: put.value,
+},
+Some(proto::record::Change::Delete(delete)) => Change::Delete { key: delete.key },
+None => return Err(Status::invalid_argument("a record without a change")),
+};
+Ok(Record {
+sequence: record.sequence,
+change,
+})
+}
+impl From<AppendRequest> for proto::AppendRequest {
+fn from(request: AppendRequest) -> Self {
+proto::AppendRequest {
+shard: 0,
+term: request.term,
+previous_sequence: request.previous_sequence,
+records: request
+.records
+.iter()
+.map(record_to_proto)
+.collect(),
+committed_sequence: request.committed_sequence,
+previous_term: request.previous_term,
+leader: request.leader,
+}
+}
+}
+impl TryFrom<proto::AppendRequest> for AppendRequest {
+type Error = Status;
+fn try_from(request: proto::AppendRequest) -> Result<Self, Status> {
+Ok(AppendRequest {
+term: request.term,
+leader: request.leader,
+previous_sequence: request.previous_sequence,
+previous_term: request.previous_term,
+records: request
+.records
+.into_iter()
+.map(record_from_proto)
+.collect::<Result<_, _>>()?,
+committed_sequence: request.committed_sequence,
+})
+}
+}
+impl From<VoteRequest> for proto::VoteRequest {
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+fn from(request: VoteRequest) -> Self {
+proto::VoteRequest {
+term: request.term,
+candidate: request.candidate,
+last_sequence: request.last_sequence,
+last_term: request.last_term,
+}
+}
+}
+/// The answer of member `from` to an `Append` call, as a message.
+pub fn appended(from: NodeId, answer: proto::AppendResponse) -> Message {
+Message::Appended(AppendAnswer {
+term: answer.term,
+from,
+appended: answer.appended,
+last_sequence: answer.last_sequence,
+})
+}
+/// The answer of member `from` to a `RequestVote` call, as a message.
+pub fn voted(from: NodeId, answer: proto::VoteResponse) -> Message {
+Message::Voted(VoteAnswer {
+term: answer.term,
+from,
+granted: answer.granted,
+})
+}
+/// The server side of both services. Each call is one message for the
+/// member, and the member's answer is the response of the call.
+pub struct Service {
+pub node: Arc<Node>,
+}
+#[tonic::async_trait]
+impl Replication for Service {
+async fn append(
+&self,
+request: Request<proto::AppendRequest>,
+) -> Result<Response<proto::AppendResponse>, Status> {
+let request = AppendRequest::try_from(request.into_inner())?;
+let answer = self
+.node
+.answer(Message::Append(request))
+.map_err(|error| Status::unavailable(error.to_string()))?;
+let Message::Appended(answer) = answer else {
+return Err(Status::internal(
+"the member answered with another kind of message",
+));
+};
+Ok(Response::new(proto::AppendResponse {
+term: answer.term,
+appended: answer.appended,
+last_sequence: answer.last_sequence,
+}))
+}
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/src/node.rs
+Listing 4.49 presents the complete async event loop, clock driver, and term-verified write path in kvraft/src/node.rs .
+Listing 4.49 Complete kvraft/src/node.rs .
+#[tonic::async_trait]
+impl Election for Service {
+async fn request_vote(
+&self,
+request: Request<proto::VoteRequest>,
+) -> Result<Response<proto::VoteResponse>, Status> {
+let request = request.into_inner();
+let request = VoteRequest {
+term: request.term,
+candidate: request.candidate,
+last_sequence: request.last_sequence,
+last_term: request.last_term,
+};
+let answer = self
+.node
+.answer(Message::Vote(request))
+.map_err(|error| Status::unavailable(error.to_string()))?;
+let Message::Voted(answer) = answer else {
+return Err(Status::internal(
+"the member answered with another kind of message",
+));
+};
+Ok(Response::new(proto::VoteResponse {
+term: answer.term,
+granted: answer.granted,
+}))
+}
+}
+//! A node: a member, its clock, and the connections that carry its
+//! messages to the other members.
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+use kv::{Change, Condition, Entry, Written};
+use kvd::api::ApiError;
+use parking_lot::Mutex;
+use raft::{Member, Message, NodeId, Outgoing, Role};
+use tokio::sync::watch;
+use tokio::task;
+use tokio::time::{interval, timeout};
+use tonic::transport::{Channel, Endpoint};
+use crate::rpc::{ElectionClient, ReplicationClient, appended, proto, voted};
+/// The length of a tick of the member's clock.
+pub const TICK: Duration = Duration::from_millis(100);
+/// How long a member waits for the answer to one message.
+const ANSWER: Duration = Duration::from_millis(500);
+/// How long a write waits for its record to be committed.
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+const COMMIT: Duration = Duration::from_secs(1);
+pub struct Node {
+pub member: Mutex<Member>,
+/// A connection to each of the other members.
+peers: BTreeMap<NodeId, Channel>,
+/// Held by the write that is in progress.
+turn: tokio::sync::Mutex<()>,
+/// The committed sequence, for writes that wait for it to advance.
+committed: watch::Sender<u64>,
+}
+impl Node {
+pub fn new(
+member: Member,
+addresses: BTreeMap<NodeId, String>,
+) -> Result<Arc<Node>, tonic::transport::Error> {
+let mut peers = BTreeMap::new();
+for (id, address) in addresses {
+peers.insert(
+id,
+Endpoint::from_shared(address)?
+.connect_timeout(ANSWER)
+.connect_lazy(),
+);
+}
+Ok(Arc::new(Node {
+member: Mutex::new(member),
+peers,
+turn: tokio::sync::Mutex::new(()),
+committed: watch::Sender::new(0),
+}))
+}
+}
+impl Node {
+/// Runs one operation on the member and publishes the committed
+/// sequence. The member waits for the disk, so the operation runs where
+/// blocking is allowed.
+fn with_member<T>(&self, operation: impl FnOnce(&mut Member) -> T) -> T {
+task::block_in_place(|| {
+let mut member = self.member.lock();
+let result = operation(&mut member);
+self.committed
+.send_replace(member.committed());
+result
+})
+}
+}
+impl Node {
+/// Sends each message in a task of its own, so that a member that does
+/// not answer delays nothing else.
+fn dispatch(self: &Arc<Node>, messages: Vec<Outgoing>) {
+for message in messages {
+tokio::spawn(Arc::clone(self).send(message));
+}
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+/// Carries one request to a member and gives the answer to this member.
+async fn send(self: Arc<Node>, outgoing: Outgoing) {
+let Some(channel) = self
+.peers
+.get(&outgoing.to)
+.cloned()
+else {
+return;
+};
+let answer = match outgoing.message {
+Message::Append(request) => {
+let call = async move {
+ReplicationClient::new(channel)
+.append(proto::AppendRequest::from(request))
+.await
+};
+timeout(ANSWER, call)
+.await
+.ok()
+.and_then(Result::ok)
+.map(|answer| appended(outgoing.to, answer.into_inner()))
+}
+Message::Vote(request) => {
+let call = async move {
+ElectionClient::new(channel)
+.request_vote(proto::VoteRequest::from(request))
+.await
+};
+timeout(ANSWER, call)
+.await
+.ok()
+.and_then(Result::ok)
+.map(|answer| voted(outgoing.to, answer.into_inner()))
+}
+// An answer travels as the response of the call that asked.
+Message::Appended(..) | Message::Voted(..) => None,
+};
+if let Some(answer) = answer {
+self.deliver(answer);
+}
+}
+/// Gives the member a message and sends what the member returns.
+fn deliver(self: &Arc<Node>, message: Message) {
+match self.with_member(|member| member.handle(message)) {
+Ok(messages) => self.dispatch(messages),
+Err(error) => eprintln!("the member could not process a message: {error}"),
+}
+}
+}
+impl Node {
+/// The member's answer to a request that arrived over gRPC.
+pub fn answer(&self, request: Message) -> io::Result<Message> {
+let mut messages = self.with_member(|member| member.handle(request))?;
+messages
+.pop()
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+.map(|outgoing| outgoing.message)
+.ok_or_else(|| io::Error::other("the member gave no answer"))
+}
+/// Advances the member's clock, for as long as the node runs.
+pub async fn run_clock(self: Arc<Node>) {
+let mut ticks = interval(TICK);
+loop {
+ticks.tick().await;
+match self.with_member(Member::tick) {
+Ok(messages) => self.dispatch(messages),
+Err(error) => eprintln!("the member could not advance its clock: {error}"),
+}
+}
+}
+}
+impl Node {
+fn not_leader(member: &Member) -> ApiError {
+match member.leader() {
+Some(leader) => ApiError::Misdirected(format!("the leader is member {leader}")),
+None => ApiError::NoLeader,
+}
+}
+/// A write on the leader. It is acknowledged when its record is
+/// committed and this member has led the same term throughout.
+pub async fn write(
+self: &Arc<Node>,
+change: Change,
+condition: Condition,
+) -> Result<Written, ApiError> {
+let turn = self.turn.lock().await;
+let last = {
+let member = self.member.lock();
+if member.role() != Role::Leader {
+return Err(Node::not_leader(&member));
+}
+member.last_sequence()
+};
+self.wait_for(last).await?;
+let (written, term, messages) = self.with_member(|member| {
+if !member.is_settled() {
+return Err(Node::not_leader(member));
+}
+let created = match &change {
+Change::Put { key, .. } | Change::Delete { key } => member.get(key).is_none(),
+};
+let version = member.propose(change, condition)?;
+Ok((
+Written { version, created },
+member.term(),
+member.replicate(),
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+kvraft/src/main.rs
+Listing 4.50 presents the complete HTTP API server and CLI bootstrap in kvraft/src/main.rs .
+Listing 4.50 Complete kvraft/src/main.rs .
+))
+})?;
+self.dispatch(messages);
+self.wait_for(written.version)
+.await?;
+drop(turn);
+// A member that lost the leadership while it waited may hold another
+// leader's record at this sequence.
+let member = self.member.lock();
+if member.role() == Role::Leader && member.term() == term {
+Ok(written)
+} else {
+Err(ApiError::Unavailable(
+"the leadership changed before the record was committed".into(),
+))
+}
+}
+async fn wait_for(&self, sequence: u64) -> Result<(), ApiError> {
+let mut committed = self.committed.subscribe();
+let reached = committed.wait_for(|&committed| committed >= sequence);
+let in_time = timeout(COMMIT, reached)
+.await
+.is_ok_and(|reached| reached.is_ok());
+if in_time {
+Ok(())
+} else {
+Err(ApiError::Unavailable(format!(
+"record {sequence} is not on a majority of the members"
+)))
+}
+}
+pub fn get(&self, key: &str) -> Result<Entry, ApiError> {
+let member = self.member.lock();
+if member.role() != Role::Leader {
+return Err(Node::not_leader(&member));
+}
+if !member.can_read() {
+return Err(ApiError::Unavailable(
+"this leader cannot confirm that it still leads".into(),
+));
+}
+member
+.get(key)
+.cloned()
+.ok_or(ApiError::NotFound)
+}
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+//! Command kvraft is a storage node whose shard elects its own leader.
+//! Every node is started the same way, with its id and the replication
+//! addresses of the other members.
+//!
+//! Run 3 nodes from code/ with:
+//!
+//! cargo run -p kvraft -- --id 1 --listen 127.0.0.1:7001 --replication 127.0.0.1:7101 --data /var/tmp/m1
+\
+//! --peer 2=http://127.0.0.1:7102 --peer 3=http://127.0.0.1:7103
+//!
+//! and the same for ids 2 and 3, each with its own ports and the other 2 as peers.
+mod node;
+mod rpc;
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use clap::Parser;
+use kv::{Change, Condition};
+use kvd::api::{ApiError, MAX_VALUE, etag, valid_key, version_header, write_condition};
+use raft::{Member, NodeId, Role};
+use serde::Serialize;
+use tokio::net::TcpListener;
+use tonic::transport::Server;
+use crate::node::Node;
+use crate::rpc::{ElectionServer, ReplicationServer, Service};
+/// Reads `2=http://127.0.0.1:7102` as member 2 at that address.
+fn parse_peer(text: &str) -> Result<(NodeId, String), String> {
+let (id, address) = text
+.split_once('=')
+.ok_or("a peer is written as id=address")?;
+let Ok(id) = id.parse() else {
+return Err("the id of a peer is a number".to_owned());
+};
+Ok((id, address.to_owned()))
+}
+#[derive(Parser)]
+struct Options {
+/// The id of this member, a number that no other member has.
+#[arg(long)]
+id: NodeId,
+/// The address of the HTTP API.
+#[arg(long, default_value = "127.0.0.1:7001")]
+listen: SocketAddr,
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+/// The address on which this member accepts messages from the others.
+#[arg(long, default_value = "127.0.0.1:7101")]
+replication: SocketAddr,
+/// Another member and its replication address, as id=address.
+#[arg(long = "peer", value_parser = parse_peer)]
+peers: Vec<(NodeId, String)>,
+#[arg(long, default_value = "data")]
+data: PathBuf,
+/// Respond without waiting for the disk.
+#[arg(long)]
+no_sync: bool,
+}
+async fn put_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+body: Bytes,
+) -> Result<Response, ApiError> {
+valid_key(&key)?;
+let condition = write_condition(&headers)?;
+let written = node
+.write(
+Change::Put {
+key,
+value: body.to_vec(),
+},
+condition,
+)
+.await?;
+let status = if written.created {
+StatusCode::CREATED
+} else {
+StatusCode::NO_CONTENT
+};
+Ok((status, [(ETAG, etag(written.version))]).into_response())
+}
+async fn delete_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+valid_key(&key)?;
+let condition = write_condition(&headers)?;
+node.write(Change::Delete { key }, condition)
+.await?;
+Ok(StatusCode::NO_CONTENT)
+}
+async fn get_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<Response, ApiError> {
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+valid_key(&key)?;
+let cached = version_header(&headers, IF_NONE_MATCH)?;
+let entry = node.get(&key)?;
+let tag = [(ETAG, etag(entry.version))];
+if cached == Some(Condition::Version(entry.version)) {
+return Ok((StatusCode::NOT_MODIFIED, tag).into_response());
+}
+Ok((
+tag,
+[(CONTENT_TYPE, "application/octet-stream")],
+entry.value,
+)
+.into_response())
+}
+#[derive(Serialize)]
+struct Health {
+id: NodeId,
+role: &'static str,
+term: u64,
+/// The leader of the term, when this member knows it.
+leader: Option<NodeId>,
+last_sequence: u64,
+committed: u64,
+}
+async fn health(State(node): State<Arc<Node>>) -> Json<Health> {
+let member = node.member.lock();
+let role = match member.role() {
+Role::Leader => "leader",
+Role::Candidate => "candidate",
+Role::Follower => "follower",
+};
+Json(Health {
+id: member.id(),
+role,
+term: member.term(),
+leader: member.leader(),
+last_sequence: member.last_sequence(),
+committed: member.committed(),
+})
+}
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+let options = Options::parse();
+let peers: BTreeMap<NodeId, String> = options.peers.into_iter().collect();
+let member = Member::open(
+&options.data,
+options.id,
+peers.keys().copied().collect(),
+!options.no_sync,
+)?;
+println!(
+"member {}, term {}, log ends at {}",
+member.id(),
+member.term(),
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+probe/src/main.rs
+Listing 4.51 presents the complete continuous availability and failover-pause measurement tool in probe/src/main.rs .
+Listing 4.51 Complete probe/src/main.rs .
+member.last_sequence()
+);
+let node = Node::new(member, peers)?;
+let replication = ReplicationServer::new(Service {
+node: Arc::clone(&node),
+});
+let election = ElectionServer::new(Service {
+node: Arc::clone(&node),
+});
+tokio::spawn(
+Server::builder()
+.add_service(replication)
+.add_service(election)
+.serve(options.replication),
+);
+tokio::spawn(Arc::clone(&node).run_clock());
+let routes = Router::new()
+.route(
+"/v1/keys/{key}",
+get(get_key)
+.put(put_key)
+.delete(delete_key),
+)
+.route("/healthz", get(health))
+.layer(DefaultBodyLimit::max(MAX_VALUE))
+.with_state(node);
+let listener = TcpListener::bind(options.listen).await?;
+println!("listening on {}", listener.local_addr()?);
+axum::serve(listener, routes).await?;
+Ok(())
+}
+//! Command probe measures how long a shard is unavailable when its leader
+//! is lost. It writes keys for a number of seconds, trying each node in turn
+//! until one accepts the write, and reports the longest pause between 2
+//! acknowledged writes.
+//!
+//! Run it from code/ with:
+//!
+//! cargo run --release -p probe -- --seconds 20 --acked acked.txt \
+//! --server http://127.0.0.1:7001 --server http://127.0.0.1:7002 --server http://127.0.0.1:7003
+use std::error::Error;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+use clap::Parser;
+use ureq::Agent;
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+#[derive(Parser)]
+struct Options {
+/// The HTTP address of a node. Given once for each node of the shard.
+#[arg(long = "server", required = true)]
+servers: Vec<String>,
+#[arg(long, default_value_t = 20)]
+seconds: u64,
+/// The file that receives the key of every acknowledged write.
+#[arg(long)]
+acked: PathBuf,
+}
+fn main() -> Result<(), Box<dyn Error>> {
+let options = Options::parse();
+let agent: Agent = Agent::config_builder()
+.timeout_global(Some(Duration::from_secs(2)))
+.build()
+.into();
+let mut file = BufWriter::new(File::create(&options.acked)?);
+let started = Instant::now();
+let (mut server, mut number, mut refused) = (0, 1, 0);
+let (mut last_success, mut longest, mut longest_at) = (started, Duration::ZERO, Duration::ZERO);
+while started.elapsed() < Duration::from_secs(options.seconds) {
+let key = format!("key-{number:06}");
+let address = format!("{}/v1/keys/{key}", options.servers[server]);
+if agent
+.put(&address)
+.send(format!("value of {key}"))
+.is_err()
+{
+// This node did not accept the write. Try the next one.
+refused += 1;
+server = (server + 1) % options.servers.len();
+thread::sleep(Duration::from_millis(20));
+continue;
+}
+let pause = last_success.elapsed();
+if pause > longest {
+(longest, longest_at) = (pause, started.elapsed());
+}
+last_success = Instant::now();
+writeln!(file, "{key}")?;
+number += 1;
+}
+file.flush()?;
+println!(
+"{} writes acknowledged in {} seconds, {refused} attempts refused",
+number - 1,
+options.seconds
+);
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+4.13 End-to-End Failover and Consensus Request Lifecycle
+Under Raft consensus ( kvraft ), steady-state writes follow the quorum path of Chapter 3, whereas a leader crash
+triggers a multi-phase election lifecycle spanning timers, durable vote persistence, and term-marker commitment:
+1. Leader Crash Detection (Election Timeout): Followers stop receiving periodic Append heartbeats ( 150 ms
+interval). After a randomized election timeout ( 600 to 1,200 ms in kvraft ), the earliest-expiring follower
+transitions to Candidate .
+2. Durable Vote Persistence: The candidate increments current_term , sets voted_for = self , writes the updated
+(term, voted_for) tuple to state.tmp , calls fdatasync(2) on the temporary file, atomically rename(2) s it over
+state , and calls fsync(2) on the parent directory ( ~2 to 8 ms ).
+3. Cross-AZ RequestVote Round Trip: The candidate broadcasts RequestVote(term, last_log_term,
+last_log_sequence) over gRPC to all peers. Each peer validates term monotonicity and log up-to-dateness,
+persists its own (term, voted_for) via atomic write-and-rename, and replies.
+4. Leadership Acquisition and Term-Marker Commit: Upon receiving a majority of votes ( 2 of 3 ), the new leader
+appends an empty-key term marker to its local WAL and replicates it via Append . Once a majority persists the
+marker, all inherited prior-term entries become committed and safe to serve.
+5. Client Reconnection and Write Resumption: Clients or routers probing the dead leader observe TCP RST or
+connection refused, retry against surviving peers, receive 421 redirects pointing to the new leader, and resume
+normal quorum writes.
+PATH / PHASE DEVICE / SUBSYSTEM
+TYPICAL
+P50 TAIL P99 PRIMARY SOURCE OF TAIL LATENCY
+Steady-State
+PUT
+Leader + Cross-AZ Quorum WAL
+fsync
+4.80 ms 16.50
+ms
+NVMe flush spikes, cross-AZ packet
+retransmissions
+Failover Phase
+1
+Follower Election Timeout Expiry 750 ms 1,180
+ms
+Randomized timeout spread ([T, 2T]), split-
+vote re-election
+Failover Phase
+2
+Candidate Atomic state Persist (2x
+fsync)
+3.20 ms 12.00
+ms
+Directory metadata fsync contention on
+ext4/XFS
+Failover Phase
+3
+Cross-AZ RequestVote + Peer
+state Persist
+4.50 ms 15.00
+ms
+Peer disk flush latency, cross-AZ RTT
+Failover Phase
+4
+Term-Marker Quorum Replication
+(Append)
+4.80 ms 16.50
+ms
+Divergent uncommitted tail rollback on lagging
+follower
+Total Failover Leader SIGKILL to First New-Term
+Write
+~765 ms ~1,225
+ms
+Dominated (> 95%) by election timeout
+window
+println!(
+"the longest pause between 2 acknowledged writes was {:.2} s, ending {:.1} s after the start",
+longest.as_secs_f64(),
+longest_at.as_secs_f64()
+);
+Ok(())
+}
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+4.14 ProductionConsensusCase Studies
+Production consensus engines harden textbook Raft and Multi-Paxos against split-brain disruptions, disk stalls, and
+Multi-Raft scaling bottlenecks:
+etcd (Kubernetes Control Plane): etcd runs a single Raft group over bbolt with default heartbeat_interval = 100
+ms and election_timeout = 1,000 ms , enabling sub-second failover across three AZs. To eliminate disruptive re-
+elections when a partitioned node reconnects with an inflated term, etcd enables Raft Pre-Vote (requiring a majority
+pre-check before incrementing term ) and CheckQuorum (stepping down an isolated leader automatically).
+Linearizable reads use ReadIndex , batching concurrent GET requests behind a single quorum heartbeat round trip
+( ~1 to 2 ms p99).
+CockroachDB (Multi-Raft with Range Leases): A single CockroachDB node hosts thousands of 512 MiB ranges,
+each backed by its own Raft group. Running independent 100 ms heartbeat timers per range would consume entire
+CPU cores; CockroachDB therefore coalesces heartbeats per peer node into one RPC per tick. Furthermore,
+CockroachDB decouples the Raft leader from the range leaseholder (a time- or epoch-based lease recorded inside
+the Raft log), allowing the leaseholder to serve linearizable reads locally from RAM with zero network round trips while
+its lease remains valid.
+TiKV ( raft-rs and Hibernated Regions): TiKV separates Raft log storage from user key-value storage across two
+dedicated RocksDB instances (or its custom Raft Engine append-only log) so heavy user-data LSM compactions
+never stall consensus heartbeats. Regions that receive zero writes for a configurable idle window enter a hibernated
+state, suspending periodic heartbeats entirely and reducing idle CPU utilization by > 60% on large clusters with
+hundreds of thousands of regions.
+Google Chubby and Spanner (Multi-Paxos): Chubby and Spanner implement Multi-Paxos with master leases
+(typically 10 s in Spanner) that allow the Paxos leader to serve linearizable reads locally without a quorum round trip.
+When a leader fails, Spannerʼs Paxos group cannot elect a new leader until the old leaderʼs lease expires unless the
+old leader explicitly relinquishes it, trading a bounded failover window for zero-RTT local reads in steady state.
+KEY IDEA
+Separating the pure consensus state machine from clocks and sockets makes safety bugs reproducible. By
+structuring raft::Node as a deterministic, allocation-light state machine driven by explicit Tick and RPC messages,
+raftsim explores hundreds of network partitions, crashes, and message reorderings in seconds on a single core,
+reproducing any invariant violation deterministically from one 64-bit RNG seed.
+EXPERIMENT
+Trigger randomized elections and verify Election Safety. Execute cargo run --release -p raftsim in code/ to
+run 200 randomized three-node fault schedules. Inspect the summary counters for elections held, acknowledged
+writes preserved, and conflicting uncommitted tails truncated, then deliberately disable durable voted_for
+persistence in a local branch to watch the simulator catch a dual-leader safety violation immediately.
+COMMON PITFALL
+Deploying Raft without Pre-Vote on wide-area or flaky networks. Without the Pre-Vote extension, a single
+partitioned follower increments its term on every election timeout ( term + 1, term + 2, ... ). The instant the
+network partition heals, its first message carries a higher term that forces the healthy leader to step down

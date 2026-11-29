@@ -1,0 +1,3068 @@
+request arrives.
+KEY IDEA
+Quorum writes mask single-node tail latency automatically. In a three-replica shard spread across three
+Availability Zones, a write completes as soon as the leader and the faster of the two followers finish fdatasync(2) .
+Even if one follower experiences a 40 ms NVMe garbage-collection pause, the quorum response time remains
+governed by the second-fastest replica rather than the slowest.
+
+Distributed Systems from the Ground Up Chapter 1. Key-Value Store: System Design
+References
+EXPERIMENT
+Quantify hot-key variance before sizing shards. Run cargo run --release -p ringsim in code/ and compare the
+maximum-to-mean shard load ratio at 1 , 8 , 64 , and 256 virtual nodes. Observe how increasing virtual nodes from
+1 to 256 compresses standard deviation by more than an order of magnitude while keeping lookup complexity at
+O(log V) (fewer than 14 binary-search comparisons for 24 nodes).
+COMMON PITFALL
+Treating p99 as additive across independent hops. Summing the p99 latencies of six serial components
+overestimates steady-state p99 when hops are independent, yet underestimates true tail latency during correlated
+failures such as an AZ-wide network brownout or synchronized LSM compaction storms. Always measure end-to-
+end latency distributions under synthetic disk and network fault injection rather than relying solely on component-
+level averages.
+D. Ongaro and J. Ousterhout, “In Search of an Understandable Consensus Algorithm (Extended Version)”, USENIX
+ATC, 2014.
+D. Karger et al., “Consistent Hashing and Random Trees: Distributed Caching Protocols for Relieving Hot Spots on the
+World Wide Web”, STOC, 1997.
+G. DeCandia et al., “Dynamo: Amazonʼs Highly Available Key-value Store”, SOSP, 2007.
+M. Elhemali et al., “Amazon DynamoDB: A Scalable, Predictably Performant, and Fully Managed NoSQL Database
+Service”, USENIX ATC, 2022.
+R. Taft et al., “CockroachDB: The Resilient Geo-Distributed SQL Database”, SIGMOD, 2020.
+M. Herlihy and J. Wing, “Linearizability : A Correctness Condition for Concurrent Objects”, ACM TOPLAS, 1990.
+M. Kleppmann, Designing Data-Intensive Applications, OʼReilly Media, 2017.
+
+Chapter 2: Storage Node and Write-Ahead Logging
+(LLD)
+02
+Storage Node
+WRITE-AHEAD LOG
+CRC32C · CRASH RECOVERY
+WAL fsync -> MemTable -> ACK
+REC 01 · CRC REC 02 · CRC REC 03 · CRC REC 04 · CRC
+TORN
+APPEND-ONLY DURABLE PREFIX | TRUNCATE ON REPLAY
+In Chapter 1, we distributed the key-value store across 24 storage nodes, replicated every shard across three
+independent failure domains, and derived quorum durability bounds under host crashes and network partitions. That
+entire distributed architecture depends on a single local-storage invariant: once a storage node acknowledges a write to
+its caller, that write must remain recoverable after the process crashes or the host loses power. If a single node loses an
+acknowledged record, then a write counted as stored on two of three replicas may survive on only one, invalidating every
+replication guarantee layered above it.
+In this chapter, I implement the storage node in Rust so that this durability invariant holds unconditionally. A storage node
+manages the live key-value map and durable log on one host. Its core engineering complexity concentrates in the few
+milliseconds during which a mutation is in flight and power may fail. We begin by analyzing what a crash can corrupt at
+each stage of a write, which motivates append-only write-ahead logging (WAL). We then specify the binary record
+format, implement CRC-32 checksummed encoding and torn-tail recovery, measure the physical latency of write versus
+fsync , and assemble the in-memory store and HTTP/1.1 interface specified in Chapter 1. Finally, we verify crash durability
+empirically in three complementary ways: by truncating and bit-flipping every byte of a log in crashsim , by terminating
+kvd with SIGKILL under active client load on one host, and by repeating the crash test across two separate network
+hosts.
+I N TH I S C H A P TE R , WE C OVE R
+crash-consistency failure modes at each stage of a mutation and the four invariants of write-ahead logging
+binary record framing with little-endian length prefixes, monotonic sequence numbers, and CRC-32 checksums
+deterministic startup recovery, torn-tail truncation via set_len , and parent-directory synchronization
+kernel page-cache buffering versus physical disk durability ( write versus fsync ) and empirical NVMe latency
+via synccost
+fail-stop error handling when write_all or sync_data returns an I/O fault
+the BTreeMap -backed Store supporting monotonic versions, conditional If-Match / If-None-Match writes, and
+cursor-paginated prefix scans
+the asynchronous axum HTTP server ( kvd ) offloading blocking disk I/O via spawn_blocking
+exhaustive byte-truncation and bit-flip verification ( crashsim ) and live SIGKILL recovery verification ( kvctl ) on
+one host and across two hosts
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+2.1 Durable Storage and Write-Ahead Logging
+A storage node holds its active key-value entries in RAM so that point reads ( GET ) and prefix scans resolve without disk
+seeks. Because volatile memory disappears when a process terminates or a server loses power, the node must persist
+every mutation on non-volatile storage in a form from which we can reconstruct the in-memory map deterministically at
+startup.
+Updating a data file in place is unsafe under power loss. Consider replacing a 1 KiB value with a new 1 KiB payload when
+power fails after half of the new bytes reach disk. On restart, the file contains the first half of the new value concatenated
+with the second half of the old value. The entry is torn, the prior value is gone, and the raw file carries no structural
+evidence of corruption.
+The defect in an in-place update is that overwriting destroys the old state before the new state becomes complete,
+creating a vulnerability window in which neither state exists. We eliminate that window by forbidding in-place mutations
+altogether. Instead, the node appends a self-contained description of each change to the end of an append-only file,
+called a log, and never modifies previously written bytes. Because we record every change durably in the log before
+mutating any in-memory index, this design is called write-ahead logging (WAL).
+With an append-only log, a crash mid-write can corrupt at most the single record currently being appended at the tail of
+the file. Every previously acknowledged record resides at an earlier byte offset that the process never touches again.
+We enforce four strict invariants on every storage node, regardless of request interleaving or crash timing:
+NO. STORAGE NODE INVARIANT OPERATIONAL GUARANTEE
+0 Every mutation is appended to the WAL and confirmed by
+fsync before the server returns a response to the client.
+Guarantees durability of acknowledged writes across process
+termination and power loss.
+1 Every mutation reaches the durable WAL before the node
+applies it to the in-memory BTreeMap.
+Prevents any concurrent reader from observing uncommitted
+state that could vanish after a crash.
+2 The in-memory BTreeMap equals the exact result of
+applying all valid WAL records in sequence order.
+Ensures that losing RAM loses zero committed state and
+recovery is deterministic.
+3 The WAL is modified exclusively by appending; bytes
+belonging to a confirmed record are never overwritten.
+Confines crash damage strictly to the tail of the file, where
+startup recovery detects and truncates incomplete frames.
+2.2 Crash Points During a Write
+Because invariant 0 and invariant 1 impose a strict total order on the write path (encode frame, append to WAL, call
+fsync , apply to BTreeMap , send HTTP response), we can enumerate the exact recovery state for a crash at every stage
+of a mutation (Figure 2-1).
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+Figure 2-1. FourCrash PointsDuring a Write and TheirRestartOutcomes.
+Write Execution Pipeline and Interruption Points
+Crash 1..4 divide a single HTTP PUT into four deterministic recovery outcomes
+Receive PUT
+Before WAL write
+WAL write()
+Mid-record bytes
+WAL fsync()
+Durable on NVMe
+HTTP 201/204
+Ack sent to client
+1
+Before WAL Write
+Disk
+Not written
+Client
+No HTTP reply
+On Restart
+Key absent
+2
+Mid-Record Write
+Disk
+Partial / torn bytes
+Client
+No HTTP reply
+On Restart
+Truncated on scan
+3
+After fsync, Pre-Reply
+Disk
+Complete record
+Client
+No HTTP reply
+On Restart
+Key present
+4
+After HTTP Reply
+Disk
+Complete record
+Client
+201 / 204 ACK
+On Restart
+Key present
+Crash points 1 and 2 leave no acknowledged write; any torn bytes
+from point 2 fail CRC32C validation and are truncated on startup.
+Crash point 3 leaves a durable record even though the client timed out; point 4 is the normal acknowledged path.
+Figure 2-1 The four execution points at which a crash can occur during a write, and the resulting state after restart.
+The third case merits explicit analysis. When the node completes fsync and terminates before writing the HTTP response
+socket, the record survives recovery even though the caller received a connection reset rather than a 201 Created or 204
+No Content . This outcome satisfies invariant 0: durability binds acknowledged writes and makes no promise that an
+unacknowledged write did not commit. From the callerʼs perspective, the outcome is indeterminate. As we established in
+Chapter 1, the caller resolves indeterminate writes safely by retrying with an idempotent PUT or a conditional If-Match
+version check. We trigger and observe this exact third case experimentally in Section 2.8.
+2.3On-Disk WAL Record Format
+When the storage node restarts, the recovery scanner must locate every record boundary across variable-length keys and
+values, and it must reject any truncated or bit-corrupted record at the end of the file.
+We satisfy both requirements by prefixing every serialized payload with an 8-byte frame header: a 4-byte little-endian
+unsigned payload length ( u32 ) followed by a 4-byte IEEE CRC-32 checksum computed over the payload bytes. Any
+single-bit flip, torn sector write, or truncated payload changes either the observed length or the recomputed CRC-32
+checksum. Figure 2-2 illustrates both the on-disk binary record layout and the synchronous write path from frame
+encoding through WAL durability to BTreeMap visibility.
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/record.rs
+Figure 2-1. On-Disk Write-Ahead Log Frame Layout and MemTable Write Path.
+On-Disk WAL Record Frame Layout (Little-Endian Byte Order)
+Append-only file · Fixed 8-byte header frames variable-length checksummed payload
+len
+4 B · u32 LE
+CRC32C
+4 B · checksum
+op
+1 B · PUT/DEL
+key
+2 B len + key bytes
+val
+remaining val bytes
+Frame Header (8 bytes) Checksummed Payload (len bytes protected by CRC32C)
+Synchronous Write Path: WAL Durability Precedes MemTable Visibility
+A crash before fsync completes leaves both the log prefix and in-memory map clean
+Encode Frame
+Serialize op, key, val
+Compute CRC32C
+Append + fsync
+Sequential write()
+Flush to NVMe media
+Mutate MemTable
+Update BTreeMap
+Advance sequence ID
+Acknowledge
+Return HTTP 200
+Write is durable
+1 2 3
+4
+Durability invariant: MemTable mutation and client acknowledgment occur only after fsync returns.
+Every record begins with an 8-byte header holding the payload length and
+CRC32C checksum so partial or corrupted tails are detected deterministically.
+Appending sequentially to the write-ahead log and flushing with fsync before updating the in-memory
+BTreeMap guarantees that acknowledged writes survive process crashes and power loss.
+Figure 2-2 On-disk WAL frame layout and synchronous write path ordering durable append ahead of in-memory state visibility.
+Inspecting the raw bytes of data/kv.log after applying two writes to user-1 illustrates the exact wire layout:
+The first four bytes ( 1400 0000 ) encode payload length 20 in little-endian byte order, followed by the 4-byte CRC-32
+checksum ( 8dd3 da1d ). Inside the 20-byte payload, the 8-byte sequence number 1 precedes the 1-byte operation tag
+( 01 for Put ), the 2-byte key length ( 0600 ), the 6-byte UTF-8 key ( user-1 ), and the remaining value bytes ( ada ). At
+byte offset 28 ( 0x1c ), the second frame opens with length 1d00 0000 ( 29 bytes).
+We implement binary framing in kv/src/record.rs . Listing 2.1 declares the CRC-32 hasher import required for payload
+integrity verification.
+Listing 2.1 Imports of kv/src/record.rs .
+Before writing the encoder and decoder, we define the core domain types in Listing 2.2. Change represents either a Put
+with key and value bytes or a Delete tombstone, Record pairs a Change with its strictly monotonic u64 log sequence
+number, and Decoded partitions every possible decode result into three mutually exclusive outcomes: Ok (a valid record
+$ xxd data/kv.log | head -4
+00000000: 1400 0000 8dd3 da1d 0100 0000 0000 0000 ................
+00000010: 0106 0075 7365 722d 3161 6461 1d00 0000 ...user-1ada....
+00000020: cefd 7d53 0200 0000 0000 0000 0106 0075 ..}S...........u
+00000030: 7365 722d 3161 6461 206c 6f76 656c 6163 ser-1ada lovelac
+use crc32fast::hash;
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/record.rs
+kv/src/record.rs
+plus byte count consumed), Incomplete (buffer ended before frame or payload completion), or Corrupt (checksum
+mismatch, unknown tag, or invalid UTF-8 key). Recovery treats Incomplete and Corrupt identically by stopping the scan,
+whereas post-mortem fault inspection benefits from distinguishing an interrupted tail write from on-disk bit corruption.
+Listing 2.2 Core record types and three-way decode outcome in kv/src/record.rs .
+Listing 2.3 defines Record::encode , which serializes the sequence number, operation tag, key length, key bytes, and
+optional value bytes into a contiguous payload vector, computes its CRC-32 digest, and prepends the 8-byte frame
+header ( len and crc ) in little-endian order. The contract guarantees that every encoded frame is self-delimiting and
+passes Record::decode without allocation ambiguity.
+Listing 2.3 Little-endian framing and CRC-32 encoding in kv/src/record.rs .
+/// A change to the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+Put { key: String, value: Vec<u8> },
+Delete { key: String },
+}
+/// A change with its position in the log. Sequence numbers start at 1 and
+/// grow by 1 with each record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+pub sequence: u64,
+pub change: Change,
+}
+/// The result of reading one record from the front of a slice of bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decoded {
+/// A whole record, and the number of bytes it occupies.
+Record { record: Record, length: usize },
+/// The bytes end before the record does.
+Incomplete,
+/// The checksum does not match the payload, or the payload is malformed.
+Corrupt,
+}
+/// The bytes of a frame: the length and the checksum.
+pub const FRAME: usize = 8;
+/// The largest payload a record may have: a key, a value of 1 MiB, and the
+/// fixed fields.
+pub const MAX_PAYLOAD: usize = (1 << 20) + 1024;
+const PUT: u8 = 1;
+const DELETE: u8 = 2;
+impl Record {
+/// Returns the record as the bytes that are appended to the log.
+pub fn encode(&self) -> Vec<u8> {
+let (kind, key, value) = match &self.change {
+Change::Put { key, value } => (PUT, key, value.as_slice()),
+Change::Delete { key } => (DELETE, key, &[][..]),
+};
+let mut payload = Vec::with_capacity(11 + key.len() + value.len());
+payload.extend_from_slice(&self.sequence.to_le_bytes());
+payload.push(kind);
+payload.extend_from_slice(&(key.len() as u16).to_le_bytes());
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/record.rs
+Listing 2.4 implements the inverse contract, Record::decode . It parses a byte slice defensively without trusting any length
+field read from disk: if fewer than 8 bytes remain or fewer than len payload bytes remain, it returns
+Decoded::Incomplete ; if the recomputed CRC-32 fails, an internal field exceeds payload bounds, the key is invalid UTF-8,
+or the operation tag is unrecognized, it returns Decoded::Corrupt . Every fixed-width field uses split_first_chunk ,
+ensuring that corrupted length headers never trigger an out-of-bounds panic.
+Listing 2.4 Defensive bounds-checked decoding in kv/src/record.rs .
+payload.extend_from_slice(key.as_bytes());
+payload.extend_from_slice(value);
+let mut bytes = Vec::with_capacity(FRAME + payload.len());
+bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+bytes.extend_from_slice(&hash(&payload).to_le_bytes());
+bytes.extend_from_slice(&payload);
+bytes
+}
+}
+impl Record {
+/// Reads the record at the front of `bytes`.
+pub fn decode(bytes: &[u8]) -> Decoded {
+let Some((length, rest)) = bytes.split_first_chunk::<4>() else {
+return Decoded::Incomplete;
+};
+let Some((checksum, rest)) = rest.split_first_chunk::<4>() else {
+return Decoded::Incomplete;
+};
+let length = u32::from_le_bytes(*length) as usize;
+if length > MAX_PAYLOAD {
+return Decoded::Corrupt;
+}
+let Some(payload) = rest.get(..length) else {
+return Decoded::Incomplete;
+};
+if hash(payload) != u32::from_le_bytes(*checksum) {
+return Decoded::Corrupt;
+}
+match parse(payload) {
+Some(record) => Decoded::Record {
+record,
+length: FRAME + length,
+},
+None => Decoded::Corrupt,
+}
+}
+}
+/// Splits a payload into its fields. It returns `None` for a payload that is
+/// too short for its fields or has an unknown kind.
+fn parse(payload: &[u8]) -> Option<Record> {
+let (sequence, rest) = payload.split_first_chunk::<8>()?;
+let (&kind, rest) = rest.split_first()?;
+let (key_length, rest) = rest.split_first_chunk::<2>()?;
+let (key, value) = rest.split_at_checked(u16::from_le_bytes(*key_length) as usize)?;
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+2.4Measuring the Physical Cost of fsync
+Invariant 0 requires confirmation from non-volatile storage before replying to a client. Issuing a write system call alone
+does not satisfy this requirement. write copies bytes from user-space memory into the operating system kernelʼs page
+cache and returns immediately; the kernel flushes dirty pages asynchronously on its own schedule. Calling fsync (or
+fdatasync , invoked in Rust via File::sync_data ) forces the kernel to flush all buffered bytes for that file descriptor to the
+storage controller and blocks until the device reports completion.
+Figure 2-3. Durability Boundaries: Process Crash (SIGKILL) vs. Host Power Loss.
+Process Crash (SIGKILL)
+OS kernel stays alive; only process address space is lost
+Host Power Loss
+All volatile DRAM is cleared; only flushed NVMe media survives
+In-Process RAM
+BTreeMap, user buffers
+LOST
+In-Process RAM
+BTreeMap, user buffers
+LOST
+Kernel Page Cache
+Buffered write() pages
+SURVIVES
+Kernel Page Cache
+Buffered write() pages
+LOST
+NVMe Disk (fsync)
+fsync-confirmed kv.log
+SURVIVES
+NVMe Disk (fsync)
+fsync-confirmed kv.log
+SURVIVES
+Durability boundary: only fsync()-confirmed WAL records survive both SIGKILL and power failure.
+A SIGKILL test alone cannot catch a missing fsync() because
+dirty pages in the kernel page cache survive process exit.
+True crash-consistent durability requires flushing through the kernel page cache onto non-volatile NVMe media with fsync().
+Figure 2-3 Durability boundaries across process termination versus host power failure.
+let key = String::from_utf8(key.to_vec()).ok()?;
+let change = match (kind, value) {
+(PUT, value) => Change::Put {
+key,
+value: value.to_vec(),
+},
+(DELETE, []) => Change::Delete { key },
+(_unknown, _value) => return None,
+};
+Some(Record {
+sequence: u64::from_le_bytes(*sequence),
+change,
+})
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+synccost/src/main.rs
+WAL
+synccost/src/main.rs
+To quantify this durability barrier on real hardware, we build the synccost microbenchmark. Listing 2.5 imports the
+filesystem, timing, and record types used by synccost .
+Listing 2.5 Imports of synccost/src/main.rs .
+Listing 2.6 appends 500 identical records twice to fresh files: once calling write_all alone ( sync = false ) and once
+calling write_all followed by sync_data ( sync = true ), reporting elapsed time, per-record latency, and sustained
+throughput for each mode.
+Listing 2.6 Measuring buffered versus durable append throughput in synccost/src/main.rs .
+Running synccost on an NVMe SSD yields a three-order-of-magnitude latency gap:
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
+use kv::{Change, Log};
+const RECORDS: u32 = 500;
+/// Appends `RECORDS` records of 100 bytes and returns the time it took.
+fn measure(directory: &Path, sync: bool) -> Result<Duration, Box<dyn Error>> {
+let mut log = Log::open(directory, sync)?.0;
+let started = Instant::now();
+for number in 0..RECORDS {
+log.append(Change::Put {
+key: format!("key-{number:06}"),
+value: vec![b'v'; 100],
+})?;
+}
+Ok(started.elapsed())
+}
+fn main() -> Result<(), Box<dyn Error>> {
+let root = env::args()
+.nth(1)
+.ok_or("usage: synccost <directory>")?;
+for (name, sync) in [("without fsync", false), ("with fsync", true)] {
+let directory = Path::new(&root).join(name.replace(' ', "-"));
+let elapsed = measure(&directory, sync)?;
+let each = elapsed.as_secs_f64() * 1000.0 / f64::from(RECORDS);
+println!(
+"{name:13}: {RECORDS} records in {:8.1} ms, {each:.3} ms per record, {:6.0} records per second",
+elapsed.as_secs_f64() * 1000.0,
+1000.0 / each
+);
+fs::remove_dir_all(&directory)?;
+}
+Ok(())
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+Figure 2-4. Empirical NVMe Write Latency: Buffered write() vs. write() + fsync().
+Per-Record Append Latency on NVMe (Drawn to Scale)
+Comparing un-synced page-cache writes against durable fsync-confirmed appends
+0 ms 1 ms 2 ms 3 ms 4 ms 5 ms 6 ms
+write() only
+(page cache)
+0.003 ms · 366,991 rec/s (sliver to scale)
+write() + fsync()
+(NVMe flush)
+5.395 ms · 185 rec/s
+Cost of per-record durability: ~1,800x higher latency per fsync() — motivating group commit and batching.
+Buffered write() returns in 3 microseconds after copying bytes into
+kernel RAM; fsync() waits 5.395 ms for the NVMe controller flush.
+Throughput drops from 366,991 records/s to 185 records/s when every single write pays a synchronous disk barrier.
+Figure 2-4 Empirical NVMe latency of buffered writes versus `fsync`-confirmed appends, drawn to scale.
+Each durable append costs 5.4 ms , roughly 1,900 times longer than copying into the kernel page cache, capping an
+unbatched single-writer disk at 185 records/s . This measurement anchors the hardware provisioning analysis we
+established in Chapter 1 and motivates the group-commit batching optimization we implement in Chapter 6. Because
+durability versus throughput is an explicit operational trade-off, kvd exposes an optional --no-sync flag that skips
+sync_data . Under --no-sync , acknowledged writes survive a process crash ( SIGKILL ) via the kernel page cache, yet
+recent writes can disappear upon host power loss. Defaulting to durable fsync ensures that no operator trades away
+power-loss safety without an explicit configuration flag.
+2.5Low-Level Architecture and Workspace Layout
+Before examining the log, store, and HTTP server implementations, we summarize the workspace crates, core types,
+operation complexities, and failure contracts.
+LOW-LEVEL DESIGN: THE STORAGE NODE
+Crates
+CRATE KIND RESPONSIBILITIES
+kv library record (binary framing and CRC-32), log (append-only WAL and crash recovery), store (BTreeMap
+state machine and optimistic concurrency checks)
+$ cargo run --release -p synccost -- /var/tmp/synccost
+without fsync: 500 records in 1.4 ms, 0.003 ms per record, 366991 records per second
+with fsync : 500 records in 2697.5 ms, 5.395 ms per record, 185 records per second
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+CRATE KIND RESPONSIBILITIES
+kvd library and
+binary
+api (RFC 9457 error mapping and conditional headers, reused across Chapters 3 to 6) and the
+axum HTTP server
+kvctl binary External load generator and post-crash durability verifier
+crashsi
+m
+binary Deterministic WAL fault injector testing every byte truncation and bit flip
+synccos
+t
+binary Microbenchmark comparing write against write plus fsync
+Types
+TYPE KEY FIELDS RESPONSIBILITY
+Change Put { key, value } or Delete { key
+}
+Represents a logical state-machine mutation
+Record sequence, change Pairs a mutation with its contiguous WAL index
+Log file, sync, next, failed Manages durable appends, startup recovery, and fail-stop latching
+Entry value, version Stores the active value bytes and current sequence version of a key
+Conditio
+n
+Always, Absent, Version(n) Encodes HTTP If-Match and If-None-Match preconditions
+Store entries: BTreeMap<String, Entry>,
+log
+Enforces check-append-apply ordering and serves memory-resident
+reads
+Operations
+OPERATION EXECUTION STEPS DOMINANT COST
+Store::put Evaluate precondition, Log::append, apply to BTreeMap 1 fsync
+Store::delet
+e
+Verify key existence and precondition, Log::append, remove from
+BTreeMap
+1 fsync
+Store::get Lookup key in BTreeMap O(log n) in RAM, zero disk I/O
+Store::list Range scan from prefix or cursor in BTreeMap O(log n + limit) in RAM, zero disk
+I/O
+Store::open Log::open with torn-tail truncation, replay valid records Linear in WAL byte size
+Failure Policy
+FAULT CONDITION DETERMINISTIC RESPONSE
+Trailing incomplete or CRC-corrupt
+record on startup
+Truncate the WAL file to the byte offset immediately after the last valid record and
+sync_all.
+I/O error returned by write_all or
+sync_data
+Latch failed = true, return HTTP 503 Service Unavailable, and reject all
+subsequent writes until operator restart.
+Listing 2.7 presents the workspace Cargo.toml , pinning the Rust edition, minimum supported compiler version, and
+shared dependency versions across all Part I crates.
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+Cargo.toml
+Listing 2.7 Workspace manifest in Cargo.toml .
+DEPENDENCY ROLE IN WORKSPACE
+axum, tokio Asynchronous HTTP/1.1 server and multi-threaded task executor
+clap Typed command-line argument parsing
+crc32fast Hardware-accelerated IEEE CRC-32 checksum computation
+parking_lot Non-poisoning mutex with fast uncontended locking
+serde JSON serialization for prefix-list responses and RFC 9457 problem payloads
+thiserror Ergonomic Error and From trait derivations for StoreError
+ureq Synchronous HTTP client used by kvctl
+xxhash-rust Fast non-cryptographic 64-bit hashing for the consistent-hash ring
+[workspace]
+resolver = "3"
+members = ["kv", "kvd", "kvctl", "crashsim", "synccost", "ring", "ringsim", "repl", "replsim", "kvnode",
+"raft", "raftsim", "kvraft", "probe", "kvrouter", "kvgroup", "kvbench",
+"ratelimit", "idgen", "shortener", "cachesim", "queuesim", "locksim", "jobsim", "notifysim", "feedsim",
+"objectsim",
+"streamsim", "chatsim", "paysim", "bookingsim", "nearbysim", "typeahead",
+"crawlsim", "metricsim", "syncsim", "editsim", "matchsim", "clicksim",
+]
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+[workspace.dependencies]
+kv = { path = "kv" }
+ring = { path = "ring" }
+repl = { path = "repl" }
+raft = { path = "raft" }
+kvd = { path = "kvd" }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+parking_lot = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+prost = "0.14"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+ureq = "3"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/log.rs
+kv/src/log.rs
+kv/src/log.rs
+2.6The Write-Ahead Log ( kv::log )
+Log owns the open file descriptor for kv.log and exposes two public operations: open , which recovers the durable
+prefix and repairs any torn tail, and append , which assigns the next contiguous sequence number and persists the framed
+record.
+Listing 2.8 imports the file I/O traits, path types, and Record codec used by kv/src/log.rs .
+Listing 2.8 Imports of kv/src/log.rs .
+Listing 2.9 defines the Log struct and Recovered return bundle. Log tracks the next sequence number to assign ( next ),
+whether sync_data is enabled ( sync ), and the fail-stop latch ( failed ). Recovered hands back the open Log , the
+ordered vector of intact Record entries, and truncated_bytes so operators can observe whether startup repaired a torn
+tail.
+Listing 2.9 Log state and Recovered summary in kv/src/log.rs .
+Startup Scan and Torn-Tail Truncation
+At startup, scan reads the raw file buffer from byte offset 0 and invokes Record::decode repeatedly until either all bytes
+are consumed or the first Incomplete or Corrupt frame is encountered. Listing 2.10 implements this pure decoding loop,
+returning the valid record vector and the exact byte offset where valid data ends.
+Listing 2.10 Sequential record scan in kv/src/log.rs .
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use crate::record::{Change, Decoded, Record};
+/// The name of the log inside the data directory.
+pub const FILE_NAME: &str = "kv.log";
+/// An open log, positioned at its end.
+pub struct Log {
+file: File,
+/// Whether `append` waits for the disk before it returns.
+sync: bool,
+/// The sequence number of the next record.
+next: u64,
+/// Set by a failed write. A failed log accepts no more records.
+failed: bool,
+}
+/// What `Log::open` found in the file.
+pub struct Recovery {
+/// The complete records, in the order they were written.
+pub records: Vec<Record>,
+/// The bytes after the last complete record, which were removed.
+pub discarded: u64,
+}
+/// Reads records from the front of `bytes` until one is incomplete or
+/// corrupt. It returns the records and the number of bytes they occupy.
+fn scan(bytes: &[u8]) -> (Vec<Record>, usize) {
+let mut records = Vec::new();
+let mut valid = 0;
+while let Decoded::Record { record, length } = Record::decode(&bytes[valid..]) {
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+WAL
+kv/src/log.rs
+Figure 2-5 traces the complete crash-recovery lifecycle: scanning valid CRC-checked frames from byte 0 , truncating the
+torn tail at the exact valid boundary, replaying the valid prefix into a fresh BTreeMap , and bounding long-term log growth
+via atomic snapshot compaction.
+Figure 2-2. Crash Recovery Replay, Torn-Tail Truncation, and Compaction.
+Sequential Startup Scan and Torn-Tail Truncation
+Recovery reads from offset 0, checks each CRC32C, and stops at the first corrupt byte
+Frame 1 (seq 1)
+PUT u1=ada · CRC OK
+Frame 2 (seq 2)
+PUT u2=bob · CRC OK
+Frame 3 (seq 3)
+DEL u1 · CRC OK
+Torn Tail (96..112)
+CRC mismatch / EOF
+Valid prefix replayed (bytes 0..95) ftruncate(fd, 96) drops partial frame
+BTreeMap MemTable Rebuild
+Deterministic replay restores live key state
+Apply Frames 1..3 in Order
+PUT u1 -> PUT u2 -> DEL u1
+Recovered MemTable Ready
+Live map: { u2 -> bob }
+2
+Atomic Snapshot and Compaction
+Eliminates obsolete overwrites and tombstones
+Write wal.compact.tmp
+Live keys only + fsync(tmp)
+Atomic rename() + dir fsync
+wal.compact.tmp -> wal.log
+4
+1
+3
+Crash recovery scans frames sequentially from offset zero, truncating any torn
+tail before replaying the valid prefix (1) into the BTreeMap MemTable (2).
+Periodic compaction (3) bounds restart latency by writing live entries to a temporary
+file, calling fsync, and replacing the old log via atomic rename and directory fsync (4).
+Figure 2-5 Startup WAL recovery, torn-tail truncation, deterministic MemTable replay, and snapshot compaction.
+Listing 2.11 implements Log::open . After opening or creating kv.log , reading its contents, and running scan , it
+truncates any trailing damaged bytes via file.set_len(valid_end) , seeks the write cursor to valid_end , calls
+file.sync_all() , and synchronizes the parent directory descriptor ( sync_dir ).
+Listing 2.11 Opening the , truncating damaged tails, and syncing the parent directory in kv/src/log.rs .
+records.push(record);
+valid += length;
+}
+(records, valid)
+}
+impl Log {
+/// Opens the log in `directory`, creating both if they do not exist.
+/// Anything after the last complete record is cut off.
+pub fn open(directory: &Path, sync: bool) -> io::Result<(Log, Recovery)> {
+fs::create_dir_all(directory)?;
+let mut file = OpenOptions::new()
+.read(true)
+.append(true)
+.create(true)
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/log.rs
+Truncating the damaged tail before accepting any new write is mandatory for correctness. If trailing garbage remained in
+the file, subsequent valid records would be appended past the corrupt offset; on the next restart, scan would halt at the
+old damage and discard newly acknowledged writes. Both sync_all calls are equally required: synchronizing the file
+descriptor persists its truncated length and contents, whereas synchronizing the parent directory persists the directory
+entry linking the filename to its inode. On POSIX filesystems, a newly created log file whose parent directory was never
+synchronized can vanish entirely after a power loss.
+Durable Appends and Fail-Stop Error Handling
+Listing 2.12 implements Log::append . Preconditions: self.failed must be false . The method constructs the next
+Record with sequence number self.next , encodes the frame, writes all bytes to disk, and optionally calls sync_data .
+Only after disk confirmation succeeds does self.next increment. On any I/O error from write_all or sync_data , the
+method sets self.failed = true and propagates the error.
+Listing 2.12 Durable append with fail-stop latching in kv/src/log.rs .
+.open(directory.join(FILE_NAME))?;
+let mut bytes = Vec::new();
+file.read_to_end(&mut bytes)?;
+let (records, valid) = scan(&bytes);
+let discarded = (bytes.len() - valid) as u64;
+if discarded > 0 {
+file.set_len(valid as u64)?;
+}
+if sync {
+// The file's length is part of the file. Its name is part of the directory.
+file.sync_all()?;
+File::open(directory)?.sync_all()?;
+}
+let next = records
+.last()
+.map_or(1, |record| record.sequence + 1);
+Ok((
+Log {
+file,
+sync,
+next,
+failed: false,
+},
+Recovery { records, discarded },
+))
+}
+}
+impl Log {
+/// Appends a change and returns the record that holds it. When the log
+/// was opened with `sync`, the record is on the disk when this returns.
+pub fn append(&mut self, change: Change) -> io::Result<Record> {
+if self.failed {
+return Err(io::Error::other(
+"the log failed on an earlier write and is closed",
+));
+}
+let record = Record {
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/store.rs
+Latching self.failed = true enforces a fail-stop policy. When write_all or sync_data fails, the on-disk tail state is
+indeterminate: the bytes may be absent, partially written, or written to a failing sector. Continuing to append risks placing
+a valid record behind a corrupt frame where recovery will never read it. Retrying fsync is equally unsafe on Linux and
+similar kernels: after returning an I/O error from fsync , the kernel marks affected page-cache pages clean and discards
+the error state, so a second fsync call can return Ok(()) even though the data never reached disk. By latching failed =
+true , the node rejects all further mutations with HTTP 503 Service Unavailable , continues serving in-memory reads,
+and awaits operator restart or host replacement. In the multi-node cluster of Chapter 1, peer replicas elect a new leader
+and absorb the failed disk without service outage.
+2.7The In-MemoryStore ( kv::store )
+Store owns both the BTreeMap<String, Entry> index and the underlying Log , funneling every mutation through a single
+ordered code path. Listing 2.13 declares the map and error imports for kv/src/store.rs .
+Listing 2.13 Imports of kv/src/store.rs .
+sequence: self.next,
+change,
+};
+if let Err(error) = self.write(&record.encode()) {
+self.failed = true;
+return Err(error);
+}
+self.next += 1;
+Ok(record)
+}
+fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+self.file.write_all(bytes)?;
+if self.sync {
+self.file.sync_data()?;
+}
+Ok(())
+}
+/// The sequence number of the last record, or 0 for an empty log.
+pub fn last_sequence(&self) -> u64 {
+self.next - 1
+}
+}
+use std::collections::BTreeMap;
+use std::io;
+use std::ops::Bound;
+use std::path::Path;
+use thiserror::Error;
+use crate::log::Log;
+use crate::record::{Change, Record};
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/store.rs
+kv/src/store.rs
+Listing 2.14 implements Store::open and the internal apply helper. Store::open delegates WAL recovery to Log::open ,
+allocates an empty BTreeMap , and replays every recovered record through apply . Because startup recovery and live
+writes invoke the exact same apply function, invariant 2 holds by construction: live state and recovered state cannot
+diverge.
+Listing 2.14 Store startup replay and single-source state application in kv/src/store.rs .
+Listing 2.15 implements Store::put and Store::delete . Both enforce the exact three-stage contract required by
+invariants 0 and 1:
+1. Validate the callerʼs Condition ( Always , Absent , or Version(expected) ) against the current BTreeMap entry so
+rejected writes never touch disk.
+2. Call self.log.append(change)? , returning early on any disk failure before mutating memory.
+3. Apply the durable record to self.entries and return the assigned version.
+Notice that an entryʼs version equals the exact sequence number of the WAL record that last updated it. Reusing the
+WAL sequence number eliminates any secondary version counter that could drift out of synchronization across crashes.
+Listing 2.15 Check-append-apply write path in kv/src/store.rs .
+impl Store {
+/// Opens the store in `directory` and applies every record of its log.
+/// It returns the store, the number of records applied, and the number
+/// of bytes that were cut from the end of the log.
+pub fn open(directory: &Path, sync: bool) -> io::Result<(Store, usize, u64)> {
+let (log, recovery) = Log::open(directory, sync)?;
+let applied = recovery.records.len();
+let mut entries = BTreeMap::new();
+for record in recovery.records {
+apply(&mut entries, record);
+}
+Ok((Store { entries, log }, applied, recovery.discarded))
+}
+}
+/// Makes the change of one record in the map. Recovery and the write path
+/// both go through this function, so they cannot disagree.
+pub fn apply(entries: &mut BTreeMap<String, Entry>, record: Record) {
+match record.change {
+Change::Put { key, value } => {
+entries.insert(
+key,
+Entry {
+value,
+version: record.sequence,
+},
+);
+}
+Change::Delete { key } => {
+entries.remove(&key);
+}
+}
+}
+impl Store {
+/// Sets the value of a key. The change is in the log before it is in
+/// the map.
+pub fn put(
+&mut self,
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+Listing 2.16 implements the read path ( Store::get , Store::list , and page ), which queries self.entries exclusively
+with zero disk I/O. Because BTreeMap maintains keys in lexicographic order, page executes a bounded range scan
+starting either at prefix or strictly after cursor , terminating at the first key that no longer starts with prefix . Fetching
+limit + 1 keys determines whether a subsequent page exists without scanning the remainder of the keyspace.
+key: String,
+value: Vec<u8>,
+condition: Condition,
+) -> Result<Written, StoreError> {
+let current = self.version(&key);
+check(condition, current)?;
+let record = self
+.log
+.append(Change::Put { key, value })?;
+let version = record.sequence;
+apply(&mut self.entries, record);
+Ok(Written {
+version,
+created: current.is_none(),
+})
+}
+/// Removes a key.
+pub fn delete(&mut self, key: &str, condition: Condition) -> Result<(), StoreError> {
+let current = self.version(key);
+if current.is_none() {
+return Err(StoreError::NotFound);
+}
+check(condition, current)?;
+let record = self.log.append(Change::Delete {
+key: key.to_owned(),
+})?;
+apply(&mut self.entries, record);
+Ok(())
+}
+fn version(&self, key: &str) -> Option<u64> {
+self.entries
+.get(key)
+.map(|entry| entry.version)
+}
+}
+pub fn check(condition: Condition, current: Option<u64>) -> Result<(), StoreError> {
+let holds = match condition {
+Condition::Always => true,
+Condition::Absent => current.is_none(),
+Condition::Version(version) => current == Some(version),
+};
+holds
+.then_some(())
+.ok_or(StoreError::ConditionFailed { current })
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/store.rs
+Listing 2.16 Point lookups and cursor-paginated prefix scans in kv/src/store.rs .
+impl Store {
+pub fn get(&self, key: &str) -> Option<&Entry> {
+self.entries.get(key)
+}
+/// Returns up to `limit` keys that start with `prefix` and sort after
+/// `after`, in order, and whether more keys follow them.
+pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> (Vec<Summary>, bool) {
+page(&self.entries, prefix, after, limit)
+}
+pub fn len(&self) -> usize {
+self.entries.len()
+}
+pub fn is_empty(&self) -> bool {
+self.entries.is_empty()
+}
+/// The sequence number of the last record in the log.
+pub fn last_sequence(&self) -> u64 {
+self.log.last_sequence()
+}
+}
+/// One page of a listing over a map of entries.
+pub fn page(
+entries: &BTreeMap<String, Entry>,
+prefix: &str,
+after: Option<&str>,
+limit: usize,
+) -> (Vec<Summary>, bool) {
+let start = match after {
+Some(key) => Bound::Excluded(key),
+None => Bound::Included(prefix),
+};
+let mut matching = entries
+.range::<str, _>((start, Bound::Unbounded))
+.take_while(|entry| entry.0.starts_with(prefix))
+.map(|(key, entry)| Summary {
+key: key.clone(),
+version: entry.version,
+size: entry.value.len(),
+});
+let page: Vec<Summary> = matching
+.by_ref()
+.take(limit)
+.collect();
+let more = matching.next().is_some();
+(page, more)
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kvd/src/main.rs
+kvd/src/main.rs
+kvd/src/api.rs
+2.8The HTTP Server ( kvd )
+The kvd binary exposes Store over the REST/HTTP contract defined in Chapter 1, translating HTTP headers into
+Condition values and mapping StoreError variants into RFC 9457 problem documents.
+Listing 2.17 lists the axum , tokio , parking_lot , and kv imports in kvd/src/main.rs .
+Listing 2.17 Imports of kvd/src/main.rs .
+Listing 2.18 defines the CLI arguments ( --listen , --data , --no-sync ) and the thread-safe AppState wrapper holding
+Arc<Mutex<Store>> .
+Listing 2.18 Command-line configuration and shared server state in kvd/src/main.rs .
+Typed Errors and Precondition Header Parsing
+We isolate HTTP error formatting and header parsing in kvd/src/api.rs so that the replicated server (Chapter 3), Raft
+server (Chapter 4), router (Chapter 5), and group-commit server (Chapter 6) reuse identical wire semantics. Listing 2.19
+declares the imports for kvd/src/api.rs .
+Listing 2.19 Imports of kvd/src/api.rs .
+use std::error::Error;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use clap::Parser;
+use kv::{Condition, Store, StoreError, Summary};
+use kvd::api::{ApiError, MAX_VALUE, etag, valid_key, version_header, write_condition};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::task;
+#[derive(Parser)]
+struct Options {
+/// The address to accept connections on.
+#[arg(long, default_value = "127.0.0.1:7001")]
+listen: SocketAddr,
+/// The directory that holds the log.
+#[arg(long, default_value = "data")]
+data: PathBuf,
+/// Respond to a write without waiting for the disk.
+#[arg(long)]
+no_sync: bool,
+}
+/// The store, shared by every request.
+type Shared = Arc<Mutex<Store>>;
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kvd/src/api.rs
+Listing 2.20 defines ApiError and its IntoResponse and From<StoreError> implementations. Every storage failure maps
+deterministically to its RFC 9457 application/problem+json response: invalid keys map to 400 , missing keys to 404 ,
+failed optimistic preconditions to 412 (carrying the current ETag when available), and failed WAL I/O to 503 .
+Listing 2.20 RFC 9457 error mapping in kvd/src/api.rs .
+use axum::Json;
+use axum::http::header::{CONTENT_TYPE, IF_MATCH, IF_NONE_MATCH};
+use axum::http::{HeaderMap, HeaderName, StatusCode};
+use axum::response::{IntoResponse, Response};
+use kv::{Condition, StoreError};
+use serde::Serialize;
+/// The ways a request can fail. Each one is a status code and a sentence.
+pub enum ApiError {
+InvalidKey,
+InvalidHeader(HeaderName),
+NotFound,
+ConditionFailed(Option<u64>),
+Unavailable(String),
+/// The request reached a node that does not serve it. The text names the reason.
+Misdirected(String),
+/// The shard has no leader at the moment. Nothing was changed.
+NoLeader,
+}
+/// The body of an error response, in the format of RFC 9457.
+#[derive(Serialize)]
+struct Problem {
+#[serde(rename = "type")]
+kind: &'static str,
+title: &'static str,
+status: u16,
+#[serde(skip_serializing_if = "String::is_empty")]
+detail: String,
+}
+impl IntoResponse for ApiError {
+fn into_response(self) -> Response {
+let (status, kind, title, detail) = match self {
+ApiError::InvalidKey => (
+StatusCode::BAD_REQUEST,
+"/problems/invalid-key",
+"The key is not valid",
+format!("a key is 1 to {MAX_KEY} characters from A-Z, a-z, 0-9, '.', '_' and '-'"),
+),
+ApiError::InvalidHeader(name) => (
+StatusCode::BAD_REQUEST,
+"/problems/invalid-header",
+"A request header is not valid",
+format!("{name} must be a version in double quotes, or * where that is allowed"),
+),
+ApiError::NotFound => (
+StatusCode::NOT_FOUND,
+"/problems/key-not-found",
+"The key does not exist",
+String::new(),
+),
+ApiError::ConditionFailed(current) => (
+StatusCode::PRECONDITION_FAILED,
+"/problems/condition-failed",
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kvd/src/api.rs
+Listing 2.21 implements write_condition and parse_etag , validating HTTP If-Match and If-None-Match headers before
+any write reaches Store . Unsupported combinations such as If-Match: * or malformed version tokens return 400 Bad
+Request rather than falling back to an unconditional write; ignoring an unrecognized precondition without returning an
+error would reintroduce the lost-update anomaly that conditional writes exist to eliminate.
+Listing 2.21 Parsing If-Match and If-None-Match preconditions in kvd/src/api.rs .
+"The condition on the key's version does not hold",
+current.map_or("the key does not exist".into(), |version| {
+format!("the key is at version {version}")
+}),
+),
+ApiError::Misdirected(detail) => (
+StatusCode::MISDIRECTED_REQUEST,
+"/problems/not-leader",
+"This node is not the leader",
+detail,
+),
+ApiError::NoLeader => (
+StatusCode::SERVICE_UNAVAILABLE,
+"/problems/no-leader",
+"The shard has no leader at the moment",
+String::new(),
+),
+ApiError::Unavailable(detail) => (
+StatusCode::SERVICE_UNAVAILABLE,
+"/problems/store-unavailable",
+"The node cannot serve the request",
+detail,
+),
+};
+let problem = Problem {
+kind,
+title,
+status: status.as_u16(),
+detail,
+};
+(
+status,
+[(CONTENT_TYPE, "application/problem+json")],
+Json(problem),
+)
+.into_response()
+}
+}
+impl From<StoreError> for ApiError {
+fn from(error: StoreError) -> Self {
+match error {
+StoreError::NotFound => ApiError::NotFound,
+StoreError::ConditionFailed { current } => ApiError::ConditionFailed(current),
+StoreError::Log(error) => ApiError::Unavailable(error.to_string()),
+}
+}
+}
+/// A version as it appears in `ETag`, `If-Match` and `If-None-Match`.
+pub fn etag(version: u64) -> String {
+format!("\"{version}\"")
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+Offloading Blocking fsync from the Async Executor
+The tokio runtime multiplexes thousands of concurrent TCP connections over a small fixed pool of worker threads.
+Blocking a runtime worker for 5.4 ms inside File::sync_data stalls every other connection scheduled on that thread.
+Listing 2.22 wraps every blocking write closure in tokio::task::spawn_blocking , dispatching disk I/O to Tokioʼs dedicated
+}
+pub fn valid_key(key: &str) -> Result<(), ApiError> {
+let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+let valid = (1..=MAX_KEY).contains(&key.len()) && key.chars().all(allowed);
+valid
+.then_some(())
+.ok_or(ApiError::InvalidKey)
+}
+/// Reads a header that holds a quoted version or `*`.
+pub fn version_header(
+headers: &HeaderMap,
+name: HeaderName,
+) -> Result<Option<Condition>, ApiError> {
+let Some(value) = headers.get(&name) else {
+return Ok(None);
+};
+let Ok(text) = value.to_str() else {
+return Err(ApiError::InvalidHeader(name));
+};
+if text == "*" {
+return Ok(Some(Condition::Absent));
+}
+let version = text
+.strip_prefix("\"")
+.and_then(|rest| rest.strip_suffix("\""))
+.and_then(|digits| digits.parse().ok());
+version
+.map(Condition::Version)
+.map(Some)
+.ok_or(ApiError::InvalidHeader(name))
+}
+/// The condition a write carries: `If-Match: "7"` requires version 7, and
+/// `If-None-Match: *` requires that the key does not exist.
+pub fn write_condition(headers: &HeaderMap) -> Result<Condition, ApiError> {
+match (
+version_header(headers, IF_MATCH)?,
+version_header(headers, IF_NONE_MATCH)?,
+) {
+(Some(Condition::Version(version)), None) => Ok(Condition::Version(version)),
+(None, Some(Condition::Absent)) => Ok(Condition::Absent),
+(None, None) => Ok(Condition::Always),
+(Some(..), ..) => Err(ApiError::InvalidHeader(IF_MATCH)),
+(None, Some(..)) => Err(ApiError::InvalidHeader(IF_NONE_MATCH)),
+}
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+WAL
+kvd/src/main.rs
+kvd/src/main.rs
+blocking thread pool while the HTTP handler suspends cleanly.
+Listing 2.22 Offloading blocking operations via spawn_blocking in kvd/src/main.rs .
+Listing 2.23 implements the PUT and DELETE HTTP handlers. Both validate the key and conditional headers before
+dispatching to spawn_blocking . PUT returns 201 Created when inserting a new key and 204 No Content when updating
+an existing entry, attaching the newly assigned ETag version header to both responses.
+Listing 2.23 HTTP handlers for PUT and DELETE in kvd/src/main.rs .
+Memory-Resident Read and Health Handlers
+Because Store::get acquires the mutex only long enough to clone an in-memory entry and performs zero disk I/O, it
+runs directly on the async worker thread without thread-pool handoff overhead. Listing 2.24 implements the GET
+/v1/keys/{key} handler, including 304 Not Modified short-circuiting when If-None-Match matches the current ETag .
+/// Runs a write on a thread that may block. A write waits for the disk, and
+/// a thread that waits must not be one of the threads that serve requests.
+async fn write<T, F>(store: Shared, work: F) -> Result<T, ApiError>
+where
+F: FnOnce(&mut Store) -> Result<T, StoreError> + Send + 'static,
+T: Send + 'static,
+{
+let result = task::spawn_blocking(move || work(&mut store.lock()))
+.await
+.map_err(|error| ApiError::Unavailable(error.to_string()))?;
+Ok(result?)
+}
+async fn put_key(
+State(store): State<Shared>,
+Path(key): Path<String>,
+headers: HeaderMap,
+body: Bytes,
+) -> Result<Response, ApiError> {
+valid_key(&key)?;
+let condition = write_condition(&headers)?;
+let written = write(store, move |store| store.put(key, body.to_vec(), condition)).await?;
+let status = if written.created {
+StatusCode::CREATED
+} else {
+StatusCode::NO_CONTENT
+};
+Ok((status, [(ETAG, etag(written.version))]).into_response())
+}
+async fn delete_key(
+State(store): State<Shared>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+valid_key(&key)?;
+let condition = write_condition(&headers)?;
+write(store, move |store| store.delete(&key, condition)).await?;
+Ok(StatusCode::NO_CONTENT)
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kvd/src/main.rs
+kvd/src/main.rs
+Listing 2.24 Point-read handler in kvd/src/main.rs .
+Listing 2.25 implements paginated prefix listing ( GET /v1/keys ) and the readiness probe ( GET /healthz ), which reports
+live key count and last committed sequence number.
+Listing 2.25 Prefix-listing and health-check handlers in kvd/src/main.rs .
+async fn get_key(
+State(store): State<Shared>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<Response, ApiError> {
+valid_key(&key)?;
+let cached = version_header(&headers, IF_NONE_MATCH)?;
+let entry = store
+.lock()
+.get(&key)
+.cloned()
+.ok_or(ApiError::NotFound)?;
+let tag = [(ETAG, etag(entry.version))];
+if cached == Some(Condition::Version(entry.version)) {
+return Ok((StatusCode::NOT_MODIFIED, tag).into_response());
+}
+Ok((
+tag,
+[(CONTENT_TYPE, "application/octet-stream")],
+entry.value,
+)
+.into_response())
+}
+#[derive(Deserialize)]
+struct ListQuery {
+#[serde(default)]
+prefix: String,
+after: Option<String>,
+limit: Option<usize>,
+}
+#[derive(Serialize)]
+struct Item {
+key: String,
+version: u64,
+size: usize,
+}
+#[derive(Serialize)]
+struct Page {
+keys: Vec<Item>,
+/// The value of `after` that returns the next page, when there is one.
+next_after: Option<String>,
+}
+async fn list_keys(State(store): State<Shared>, Query(query): Query<ListQuery>) -> Json<Page> {
+let limit = query
+.limit
+.unwrap_or(100)
+.clamp(1, 1000);
+let (page, more) = store
+.lock()
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kvd/src/main.rs
+Listing 2.26 wires the axum router, recovers Store from disk, prints the recovery summary ( recovered ... keys from ...
+records, cut ... bytes ), and binds the TCP listener.
+Listing 2.26 Server bootstrap and route registration in kvd/src/main.rs .
+.list(&query.prefix, query.after.as_deref(), limit);
+let next_after = page
+.last()
+.filter(|_last| more)
+.map(|last| last.key.clone());
+let keys = page
+.into_iter()
+.map(|Summary { key, version, size }| Item { key, version, size })
+.collect();
+Json(Page { keys, next_after })
+}
+#[derive(Serialize)]
+struct Health {
+status: &'static str,
+keys: usize,
+last_sequence: u64,
+}
+async fn health(State(store): State<Shared>) -> Json<Health> {
+let store = store.lock();
+Json(Health {
+status: "ok",
+keys: store.len(),
+last_sequence: store.last_sequence(),
+})
+}
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+let options = Options::parse();
+let (store, applied, discarded) = Store::open(&options.data, !options.no_sync)?;
+println!(
+"recovered {} keys from {applied} records, cut {discarded} bytes from the end of the log",
+store.len()
+);
+let routes = Router::new()
+.route("/v1/keys", get(list_keys))
+.route(
+"/v1/keys/{key}",
+get(get_key)
+.put(put_key)
+.delete(delete_key),
+)
+.route("/healthz", get(health))
+.layer(DefaultBodyLimit::max(MAX_VALUE))
+.with_state(Arc::new(Mutex::new(store)));
+let listener = TcpListener::bind(options.listen).await?;
+println!("listening on {}", listener.local_addr()?);
+axum::serve(listener, routes).await?;
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+crashsim/src/main.rs
+Exercising the Running Node
+Building the workspace in release mode and starting kvd exposes the full API surface:
+Three requests confirm input validation, method enforcement, and readiness telemetry:
+Both 405 Method Not Allowed and the allow response header are generated automatically by axum from the HTTP verbs
+registered on /v1/keys/:key .
+2.9Exhaustive Crash Simulation ( crashsim )
+A handful of manual unit tests cannot establish that WAL recovery handles every possible tear point or bit flip. To verify
+recovery exhaustively, we implement crashsim , which constructs a 5-record reference log of 152 bytes and subjects
+copies of that log to every single truncation length ( 0 to 152 ) and every single-byte bit inversion ( 0 to 151 ).
+Listing 2.27 declares the filesystem and kv imports in crashsim/src/main.rs .
+Listing 2.27 Imports of crashsim/src/main.rs .
+Ok(())
+}
+$ cd code
+$ cargo build --release
+$ ./target/release/kvd --listen 127.0.0.1:7001 --data /var/tmp/kvd
+recovered 0 keys from 0 records, cut 0 bytes from the end of the log
+listening on 127.0.0.1:7001
+$ curl -i -X PUT 'http://127.0.0.1:7001/v1/keys/bad%20key' --data-binary 'x'
+HTTP/1.1 400 Bad Request
+content-type: application/problem+json
+content-length: 153
+{"type":"/problems/invalid-key","title":"The key is not valid","status":400,"detail":"a key is 1 to 256
+characters from A-Z, a-z, 0-9, '.', '_' and '-'"}
+$ curl -i -X POST http://127.0.0.1:7001/v1/keys/user-1 --data-binary 'x'
+HTTP/1.1 405 Method Not Allowed
+allow: GET,HEAD,PUT,DELETE
+content-length: 0
+$ curl -i http://127.0.0.1:7001/healthz
+HTTP/1.1 200 OK
+content-type: application/json
+content-length: 42
+{"status":"ok","keys":2,"last_sequence":5}
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::path::Path;
+use std::process;
+use kv::log::FILE_NAME;
+use kv::{Change, Log, Record};
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+WAL
+crashsim/src/main.rs
+WAL
+crashsim/src/main.rs
+Listing 2.28 constructs the 5-record reference WAL and captures its raw bytes together with the exact byte boundary
+( ends ) of each record.
+Listing 2.28 Generating the 5-record reference in crashsim/src/main.rs .
+Listing 2.29 writes a mutated byte image to a temporary directory, invokes Log::open , and asserts that the recovered
+record sequence matches the exact prefix expected prior to the fault offset.
+Listing 2.29 Recovering a damaged copy and asserting exact prefix equality in crashsim/src/main.rs .
+/// The changes of the test log.
+fn changes() -> Vec<Change> {
+let put = |key: &str, value: &str| Change::Put {
+key: key.into(),
+value: value.into(),
+};
+vec![
+put("user-1", "ada"),
+put("user-2", "grace"),
+put("user-1", "ada lovelace"),
+Change::Delete {
+key: "user-2".into(),
+},
+put("user-3", "barbara"),
+]
+}
+/// Writes the changes to a log in `directory`. It returns the bytes of the
+/// log and the offset at which each record ends.
+fn build(directory: &Path) -> Result<(Vec<u8>, Vec<usize>), Box<dyn Error>> {
+let mut log = Log::open(directory, false)?.0;
+let mut ends = Vec::new();
+for change in changes() {
+let record = log.append(change)?;
+ends.push(ends.last().copied().unwrap_or(0) + record.encode().len());
+}
+Ok((fs::read(directory.join(FILE_NAME))?, ends))
+}
+/// Replaces the log in `directory` with `bytes` and opens it.
+fn recover(directory: &Path, bytes: &[u8]) -> Result<Vec<Record>, Box<dyn Error>> {
+fs::write(directory.join(FILE_NAME), bytes)?;
+let recovery = Log::open(directory, false)?.1;
+Ok(recovery.records)
+}
+/// Whether `records` are exactly the first `count` changes, in order.
+fn is_prefix(records: &[Record], count: usize) -> bool {
+let expected = changes();
+records.len() == count
+&& records
+.iter()
+.zip(&expected)
+.enumerate()
+.all(|(index, (record, change))| {
+record.sequence == index as u64 + 1 && &record.change == change
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+crashsim/src/main.rs
+crashsim/src/main.rs
+Listing 2.30 implements cuts , slicing the reference log at every integer length from 0 to bytes.len() and asserting that
+each recovery returns exactly the records whose full byte span fits within the cut.
+Listing 2.30 Exhaustive byte-truncation sweep in crashsim/src/main.rs .
+Storage devices can also return corrupted bits rather than short files. Listing 2.31 implements flips , inverting one bit in
+each byte offset across the entire 152-byte file in separate runs and verifying that CRC-32 validation halts at the
+corrupted frame and returns all preceding records intact.
+Listing 2.31 Exhaustive single-bit corruption sweep in crashsim/src/main.rs .
+})
+}
+/// Cuts the log at every length and checks that recovery returns the records
+/// that end at or before the cut.
+fn cuts(directory: &Path, log: &[u8], ends: &[usize]) -> Result<(), Box<dyn Error>> {
+for length in 0..=log.len() {
+let complete = ends
+.iter()
+.filter(|&&end| end <= length)
+.count();
+let records = recover(directory, &log[..length])?;
+if !is_prefix(&records, complete) {
+return Err(format!(
+"cut at {length}: expected {complete} records, recovered {}",
+records.len()
+)
+.into());
+}
+}
+println!(
+"cut at every length from 0 to {}: each recovery returned the complete records",
+log.len()
+);
+let mut first = 0;
+for (count, &end) in ends.iter().enumerate() {
+println!(" lengths {first:3} to {:3}: {count} records", end - 1);
+first = end;
+}
+println!(" length {first:3} : {} records", ends.len());
+Ok(())
+}
+/// Flips 1 bit in each byte in turn and checks that recovery returns the
+/// records before the damaged one.
+fn flips(directory: &Path, log: &[u8], ends: &[usize]) -> Result<(), Box<dyn Error>> {
+for position in 0..log.len() {
+let mut damaged = log.to_vec();
+damaged[position] ^= 0x10;
+let before = ends
+.iter()
+.filter(|&&end| end <= position)
+.count();
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+crashsim/src/main.rs
+Listing 2.32 executes cuts , flips , and a post-truncation append check verifying that appending after cutting at byte 63
+continues cleanly at sequence number 3 .
+Listing 2.32 Entry point of crashsim/src/main.rs .
+let records = recover(directory, &damaged)?;
+if !is_prefix(&records, before) {
+return Err(format!(
+"flip at {position}: expected {before} records, recovered {}",
+records.len()
+)
+.into());
+}
+}
+println!(
+"1 bit flipped in each of {} bytes: each recovery returned the records before the damage",
+log.len()
+);
+Ok(())
+}
+fn run(directory: &Path) -> Result<(), Box<dyn Error>> {
+let (log, ends) = build(directory)?;
+let boundaries: Vec<String> = ends
+.iter()
+.map(usize::to_string)
+.collect();
+println!(
+"a log of {} records and {} bytes, with records ending at {}",
+ends.len(),
+log.len(),
+boundaries.join(", ")
+);
+cuts(directory, &log, &ends)?;
+flips(directory, &log, &ends)?;
+let records = recover(directory, &log[..ends[1] + 5])?;
+let mut reopened = Log::open(directory, false)?.0;
+let next = reopened.append(Change::Delete {
+key: "user-1".into(),
+})?;
+println!(
+"after a cut at {}: {} records recovered, and the next record has sequence {}",
+ends[1] + 5,
+records.len(),
+next.sequence
+);
+Ok(())
+}
+fn main() -> Result<(), Box<dyn Error>> {
+let directory = env::temp_dir().join(format!("crashsim-{}", process::id()));
+let result = run(&directory);
+fs::remove_dir_all(&directory)?;
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kvctl/src/main.rs
+Executing crashsim confirms zero recovery discrepancies across all 305 injected fault states:
+OBSERVED OUTPUT VERIFIED PROPERTY
+lengths 28 to 57: 1 records A record recovers only when every single byte is present; 29 of 30 bytes of
+record 2 are truncated cleanly.
+each recovery returned the complete records No truncation offset yields a partial record, fabricated value, or sequence
+reordering.
+1 bit flipped in each of 152 bytes Bit corruption anywhere in the header or payload (including the length
+prefix) triggers rejection and preserves the valid prefix.
+after a cut at 63: 2 records recovered, and
+the next record has sequence 3
+Truncation repairs the tail on disk so subsequent appends resume with
+contiguous sequence numbers.
+The bit-flip test also exposes a structural boundary of single-node storage: flipping a bit inside record 2 causes recovery
+to stop at record 2 and discard records 3 to 5, even though records 3 to 5 remain intact on disk. For tail corruption
+caused by an interrupted write, stopping and truncating is exact. For mid-file media corruption, the single disk has lost
+previously acknowledged state that local recovery cannot reconstruct. In our multi-node architecture, peer replicas
+supply the lost suffix, which is why we add quorum replication in Chapter 3.
+2.10Live Crash Testing UnderLoad ( kvctl )
+Whereas crashsim exercises Log directly, end-to-end verification must cover the entire stack: HTTP parsing, tokio task
+scheduling, Store locking, WAL appends, and OS file descriptors. We implement kvctl as an independent external
+oracle: kvctl load issues sequential PUT requests and appends each acknowledged key-value pair to a local ledger file
+( acked.txt ) only after receiving a 201 or 204 response, and kvctl verify reads back every recorded entry after server
+restart.
+Listing 2.33 lists the CLI and HTTP client imports in kvctl/src/main.rs .
+Listing 2.33 Imports of kvctl/src/main.rs .
+result
+}
+$ cargo run -p crashsim
+a log of 5 records and 152 bytes, with records ending at 28, 58, 95, 120, 152
+cut at every length from 0 to 152: each recovery returned the complete records
+lengths 0 to 27: 0 records
+lengths 28 to 57: 1 records
+lengths 58 to 94: 2 records
+lengths 95 to 119: 3 records
+lengths 120 to 151: 4 records
+length 152 : 5 records
+1 bit flipped in each of 152 bytes: each recovery returned the records before the damage
+after a cut at 63: 2 records recovered, and the next record has sequence 3
+use std::error::Error;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use clap::{Parser, Subcommand};
+use ureq::Agent;
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kvctl/src/main.rs
+kvctl/src/main.rs
+Listing 2.34 implements load , which writes keys sequentially, records every acknowledged write to disk via the client
+ledger, and halts cleanly when the server disconnects.
+Listing 2.34 Sequential load generator and external acknowledgement log in kvctl/src/main.rs .
+Listing 2.35 implements verify , which iterates over every line in acked.txt , executes GET /v1/keys/{key} , checks exact
+value equality, and reports any missing or mismatched keys.
+Listing 2.35 Post-recovery durability verifier in kvctl/src/main.rs .
+/// Writes `count` keys. A key is recorded in `acked` only after the server
+/// has answered with a success status.
+fn load(agent: &Agent, server: &str, count: u32, acked: &PathBuf) -> Result<(), Box<dyn Error>> {
+let mut file = BufWriter::new(File::create(acked)?);
+let mut written = 0;
+for number in 1..=count {
+let key = format!("key-{number:06}");
+if let Err(error) = agent
+.put(format!("{server}/v1/keys/{key}"))
+.send(format!("value of {key}"))
+{
+println!("write {number} failed: {error}");
+break;
+}
+writeln!(file, "{key}")?;
+written += 1;
+}
+file.flush()?;
+println!("{written} writes acknowledged");
+Ok(())
+}
+/// Reads every acknowledged key and compares the value with the one that
+/// was written.
+fn verify(agent: &Agent, server: &str, acked: &PathBuf) -> Result<(), Box<dyn Error>> {
+let keys = fs::read_to_string(acked)?;
+let (mut found, mut missing) = (0, 0);
+for key in keys.lines() {
+let value = match agent
+.get(format!("{server}/v1/keys/{key}"))
+.call()
+{
+Ok(mut response) => response
+.body_mut()
+.read_to_string()?,
+Err(ureq::Error::StatusCode(404)) => String::new(),
+Err(error) => return Err(error.into()),
+};
+if value == format!("value of {key}") {
+found += 1;
+} else {
+missing += 1;
+}
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+While kvctl load streams writes, we terminate kvd immediately with SIGKILL ( pkill -9 ), preventing user-space
+cleanup handlers or destructors from executing:
+OBSERVED OUTPUT DIAGNOSTIC MEANING
+494 acknowledged, 494 found, 0
+missing
+Every acknowledged write survived SIGKILL and restarted intact.
+recovered 495 keys Record 495 completed fsync before the process terminated, even though the TCP response
+never reached the client.
+cut 0 bytes SIGKILL arrived outside the brief write_all syscall window, leaving zero partial trailing
+bytes.
+Write 495 reproduces the third crash point of Figure 2-1: durable on disk yet unacknowledged at the client.
+Why Process-Kill Tests Cannot Validate Power-Loss Durability
+Running the identical SIGKILL experiment with --no-sync also passes with zero missing keys:
+Concluding from this output that fsync is unnecessary would be a grave engineering mistake. When SIGKILL terminates
+a user-space process, the operating system kernel continues running and flushes dirty page-cache buffers to disk
+moments later. Only a fault that halts the kernel itself, such as power loss or a kernel panic, drops unsynchronized page-
+cache buffers. Consequently, process-kill testing verifies crash-recovery code paths yet provides zero evidence of
+power-loss durability.
+println!(
+"{} acknowledged, {found} found, {missing} missing",
+found + missing
+);
+Ok(())
+}
+$ ./target/release/kvd --data /var/tmp/kvd &
+recovered 0 keys from 0 records, cut 0 bytes from the end of the log
+listening on 127.0.0.1:7001
+$ ./target/release/kvctl load --server http://127.0.0.1:7001 --count 5000 --acked acked.txt &
+$ sleep 3; pkill -9 -x kvd
+write 495 failed: io: Peer disconnected
+494 writes acknowledged
+$ ./target/release/kvd --data /var/tmp/kvd &
+recovered 495 keys from 495 records, cut 0 bytes from the end of the log
+listening on 127.0.0.1:7001
+$ ./target/release/kvctl verify --server http://127.0.0.1:7001 --acked acked.txt
+494 acknowledged, 494 found, 0 missing
+$ ./target/release/kvd --data /var/tmp/kvd --no-sync &
+$ ./target/release/kvctl load --server http://127.0.0.1:7001 --count 200000 --acked acked.txt &
+$ sleep 1.5; pkill -9 -x kvd
+write 8595 failed: io: Connection reset by peer (os error 104)
+8594 writes acknowledged
+$ ./target/release/kvd --data /var/tmp/kvd --no-sync &
+recovered 8594 keys from 8594 records, cut 0 bytes from the end of the log
+$ ./target/release/kvctl verify --server http://127.0.0.1:7001 --acked acked.txt
+8594 acknowledged, 8594 found, 0 missing
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+Running the Crash Verification Across Two Network Hosts
+Because kvd and kvctl communicate strictly over HTTP, we can separate the fault domain of the server from the
+external oracle by running kvd on host node-b ( 10.0.0.2 ) and kvctl on host node-a (Figure 2-6).
+Figure 2-6. Two-Host Crash Verification Topology (node-a vs. node-b).
+node-a (Verifier Host)
+External client isolated from target crashes
+node-b (Storage Host)
+Storage node subjected to SIGKILL + restart
+kvctl
+HTTP PUT load & verifier
+acked.txt
+Local log of 201/204 keys
+2 Record ACKed key
+kvd
+Storage daemon under test
+kv.log
+fsync-confirmed WAL
+fsync / replay
+3
+SIGKILL + restart
+1
+HTTP PUT
+4
+Verify GET
+5
+1,107 keys OK
+Result: all 1,107 keys recorded in acked.txt on node-a were read back intact after SIGKILL and restart on node-b.
+Running kvctl on a separate host guarantees that the verifier's ground-truth acked.txt survives when kvd is killed.
+Steps 1-2 stream PUTs and record acknowledgments; step 3 kills and restarts kvd; steps 4-5 verify all 1,107 keys.
+Figure 2-6 Separating the external verification client (`node-a`) from the storage node under test (`node-b`).
+Keeping acked.txt on node-a isolates the test oracle from every fault injected on node-b . This external-oracle
+methodology (record acknowledgements outside the system under test, inject a fault, recover, and verify every recorded
+outcome) generalizes directly to the replication and Raft leader-election experiments we run in Chapters 3 and 4.
+node-a$ scp target/release/kvd node-b:/tmp/kvd
+node-b$ /tmp/kvd --listen 0.0.0.0:7001 --data /tmp/kvd-data &
+recovered 0 keys from 0 records, cut 0 bytes from the end of the log
+listening on 0.0.0.0:7001
+node-a$ ./target/release/kvctl load --server http://10.0.0.2:7001 --count 5000 --acked acked.txt &
+node-b$ pkill -9 -x kvd
+write 1108 failed: io: Connection reset by peer (os error 104)
+1107 writes acknowledged
+node-b$ /tmp/kvd --listen 0.0.0.0:7001 --data /tmp/kvd-data &
+recovered 1107 keys from 1107 records, cut 0 bytes from the end of the log
+node-a$ ./target/release/kvctl verify --server http://10.0.0.2:7001 --acked acked.txt
+1107 acknowledged, 1107 found, 0 missing
+node-a$ curl http://10.0.0.2:7001/healthz
+{"status":"ok","keys":1107,"last_sequence":1107}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/lib.rs
+DEPLOYMENT
+TOPOLOGY SERVER COMMAND CLIENT COMMAND
+Single host (loopback) kvd --listen 127.0.0.1:7001 kvctl ... --server http://127.0.0.1:7001
+Two hosts on a LAN kvd --listen 0.0.0.0:7001 on node-b kvctl ... --server http://<node-b-ip>:7001
+on node-a
+Two cloud VMs Same as LAN, with TCP port 7001 allowed in
+security group
+Same as LAN, targeting the private VPC address of
+node-b
+2.11 Residual Limitations of a Single Storage Node
+Even with crash-safe write-ahead logging verified, five physical limits remain on a single host, each motivating a specific
+distributed component in subsequent chapters:
+NO. SINGLE-NODE LIMITATION FAILURE CONSEQUENCE ARCHITECTURAL MITIGATION
+0 The WAL resides on one local
+disk.
+Permanent disk or host failure destroys
+all stored data.
+Three-way leader-follower quorum
+replication (Chapter 3).
+1 The node runs as one process. Every client request fails during crashes
+or restarts.
+Automated Raft leader election (Chapter
+4).
+2 Every write triggers its own
+fsync.
+Single-node throughput caps at ~185
+writes/s on NVMe.
+WAL group commit (Chapter 6) and
+horizontal sharding across 24 nodes.
+3 The WAL grows monotonically
+without compaction.
+Disk consumption and startup replay
+duration increase unboundedly.
+Periodic state snapshots followed by log
+truncation (Chapter 1).
+4 All active entries reside in one
+hostʼs RAM.
+Corpus size cannot exceed single-server
+memory capacity.
+Consistent-hash sharding and request
+routing (Chapter 5).
+Within these bounds, our single storage node preserves every acknowledged write across SIGKILL crashes, arbitrary tail
+truncations, and single-bit tail corruption. In Chapter 3, we layer leader-follower quorum replication directly onto this WAL
+foundation.
+2.12 Complete Source Listings
+For reference and reproducibility, Listings 2.36 through 2.45 include the complete source files of the five workspace
+crates developed in this chapter.
+Listing 2.36 declares the public module exports of the kv library crate ( log , record , and store ).
+Listing 2.36 Complete kv/src/lib.rs .
+//! A key-value store for one node that keeps every acknowledged write across
+//! a crash. A write is appended to a log on disk before it is applied in
+//! memory, and the log is read back when the store is opened.
+pub mod log;
+pub mod record;
+pub mod store;
+pub use log::{Log, Recovery};
+pub use record::{Change, Decoded, Record};
+pub use store::{Condition, Entry, Store, StoreError, Summary, Write, Written, apply, check, page};
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/record.rs
+Listing 2.37 presents the complete binary record codec, CRC-32 checksum verification, and unit tests in
+kv/src/record.rs .
+Listing 2.37 Complete kv/src/record.rs .
+//! The format of one record of the log.
+//!
+//! A record is a frame of 8 bytes followed by a payload:
+//!
+//! ```text
+//! length: u32 | checksum: u32 | sequence: u64 | kind: u8 | key length: u16 | key | value
+//! ```
+//!
+//! `length` counts the bytes of the payload and `checksum` is the CRC-32 of
+//! the payload. All integers are little-endian.
+use crc32fast::hash;
+/// A change to the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+Put { key: String, value: Vec<u8> },
+Delete { key: String },
+}
+/// A change with its position in the log. Sequence numbers start at 1 and
+/// grow by 1 with each record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+pub sequence: u64,
+pub change: Change,
+}
+/// The result of reading one record from the front of a slice of bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decoded {
+/// A whole record, and the number of bytes it occupies.
+Record { record: Record, length: usize },
+/// The bytes end before the record does.
+Incomplete,
+/// The checksum does not match the payload, or the payload is malformed.
+Corrupt,
+}
+/// The bytes of a frame: the length and the checksum.
+pub const FRAME: usize = 8;
+/// The largest payload a record may have: a key, a value of 1 MiB, and the
+/// fixed fields.
+pub const MAX_PAYLOAD: usize = (1 << 20) + 1024;
+const PUT: u8 = 1;
+const DELETE: u8 = 2;
+impl Record {
+/// Returns the record as the bytes that are appended to the log.
+pub fn encode(&self) -> Vec<u8> {
+let (kind, key, value) = match &self.change {
+Change::Put { key, value } => (PUT, key, value.as_slice()),
+Change::Delete { key } => (DELETE, key, &[][..]),
+};
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+let mut payload = Vec::with_capacity(11 + key.len() + value.len());
+payload.extend_from_slice(&self.sequence.to_le_bytes());
+payload.push(kind);
+payload.extend_from_slice(&(key.len() as u16).to_le_bytes());
+payload.extend_from_slice(key.as_bytes());
+payload.extend_from_slice(value);
+let mut bytes = Vec::with_capacity(FRAME + payload.len());
+bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+bytes.extend_from_slice(&hash(&payload).to_le_bytes());
+bytes.extend_from_slice(&payload);
+bytes
+}
+}
+impl Record {
+/// Reads the record at the front of `bytes`.
+pub fn decode(bytes: &[u8]) -> Decoded {
+let Some((length, rest)) = bytes.split_first_chunk::<4>() else {
+return Decoded::Incomplete;
+};
+let Some((checksum, rest)) = rest.split_first_chunk::<4>() else {
+return Decoded::Incomplete;
+};
+let length = u32::from_le_bytes(*length) as usize;
+if length > MAX_PAYLOAD {
+return Decoded::Corrupt;
+}
+let Some(payload) = rest.get(..length) else {
+return Decoded::Incomplete;
+};
+if hash(payload) != u32::from_le_bytes(*checksum) {
+return Decoded::Corrupt;
+}
+match parse(payload) {
+Some(record) => Decoded::Record {
+record,
+length: FRAME + length,
+},
+None => Decoded::Corrupt,
+}
+}
+}
+/// Splits a payload into its fields. It returns `None` for a payload that is
+/// too short for its fields or has an unknown kind.
+fn parse(payload: &[u8]) -> Option<Record> {
+let (sequence, rest) = payload.split_first_chunk::<8>()?;
+let (&kind, rest) = rest.split_first()?;
+let (key_length, rest) = rest.split_first_chunk::<2>()?;
+let (key, value) = rest.split_at_checked(u16::from_le_bytes(*key_length) as usize)?;
+let key = String::from_utf8(key.to_vec()).ok()?;
+let change = match (kind, value) {
+(PUT, value) => Change::Put {
+key,
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/log.rs
+Listing 2.38 presents the complete append-only WAL, torn-tail recovery, directory sync, and fail-stop error latch in
+kv/src/log.rs .
+Listing 2.38 Complete kv/src/log.rs .
+value: value.to_vec(),
+},
+(DELETE, []) => Change::Delete { key },
+(_unknown, _value) => return None,
+};
+Some(Record {
+sequence: u64::from_le_bytes(*sequence),
+change,
+})
+}
+//! The write-ahead log: a file that only grows, to which every change is
+//! appended before it is applied.
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use crate::record::{Change, Decoded, Record};
+/// The name of the log inside the data directory.
+pub const FILE_NAME: &str = "kv.log";
+/// An open log, positioned at its end.
+pub struct Log {
+file: File,
+/// Whether `append` waits for the disk before it returns.
+sync: bool,
+/// The sequence number of the next record.
+next: u64,
+/// Set by a failed write. A failed log accepts no more records.
+failed: bool,
+}
+/// What `Log::open` found in the file.
+pub struct Recovery {
+/// The complete records, in the order they were written.
+pub records: Vec<Record>,
+/// The bytes after the last complete record, which were removed.
+pub discarded: u64,
+}
+/// Reads records from the front of `bytes` until one is incomplete or
+/// corrupt. It returns the records and the number of bytes they occupy.
+fn scan(bytes: &[u8]) -> (Vec<Record>, usize) {
+let mut records = Vec::new();
+let mut valid = 0;
+while let Decoded::Record { record, length } = Record::decode(&bytes[valid..]) {
+records.push(record);
+valid += length;
+}
+(records, valid)
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+impl Log {
+/// Opens the log in `directory`, creating both if they do not exist.
+/// Anything after the last complete record is cut off.
+pub fn open(directory: &Path, sync: bool) -> io::Result<(Log, Recovery)> {
+fs::create_dir_all(directory)?;
+let mut file = OpenOptions::new()
+.read(true)
+.append(true)
+.create(true)
+.open(directory.join(FILE_NAME))?;
+let mut bytes = Vec::new();
+file.read_to_end(&mut bytes)?;
+let (records, valid) = scan(&bytes);
+let discarded = (bytes.len() - valid) as u64;
+if discarded > 0 {
+file.set_len(valid as u64)?;
+}
+if sync {
+// The file's length is part of the file. Its name is part of the directory.
+file.sync_all()?;
+File::open(directory)?.sync_all()?;
+}
+let next = records
+.last()
+.map_or(1, |record| record.sequence + 1);
+Ok((
+Log {
+file,
+sync,
+next,
+failed: false,
+},
+Recovery { records, discarded },
+))
+}
+}
+impl Log {
+/// Appends a change and returns the record that holds it. When the log
+/// was opened with `sync`, the record is on the disk when this returns.
+pub fn append(&mut self, change: Change) -> io::Result<Record> {
+if self.failed {
+return Err(io::Error::other(
+"the log failed on an earlier write and is closed",
+));
+}
+let record = Record {
+sequence: self.next,
+change,
+};
+if let Err(error) = self.write(&record.encode()) {
+self.failed = true;
+return Err(error);
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+}
+self.next += 1;
+Ok(record)
+}
+fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+self.file.write_all(bytes)?;
+if self.sync {
+self.file.sync_data()?;
+}
+Ok(())
+}
+/// The sequence number of the last record, or 0 for an empty log.
+pub fn last_sequence(&self) -> u64 {
+self.next - 1
+}
+}
+impl Log {
+/// Appends records that another node numbered, in one write and with one
+/// wait for the disk. The first record must follow the last record of
+/// this log.
+pub fn append_records(&mut self, records: &[Record]) -> io::Result<()> {
+if self.failed {
+return Err(io::Error::other(
+"the log failed on an earlier write and is closed",
+));
+}
+let misplaced = (self.next..)
+.zip(records)
+.find(|(expected, record)| record.sequence != *expected);
+if let Some((expected, record)) = misplaced {
+return Err(io::Error::other(format!(
+"record {} cannot follow record {}",
+record.sequence,
+expected - 1
+)));
+}
+let bytes: Vec<u8> = records
+.iter()
+.flat_map(Record::encode)
+.collect();
+if let Err(error) = self.write(&bytes) {
+self.failed = true;
+return Err(error);
+}
+self.next += records.len() as u64;
+Ok(())
+}
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kv/src/store.rs
+Listing 2.39 presents the complete BTreeMap -backed Store , optimistic precondition evaluation, and paginated prefix
+scans in kv/src/store.rs .
+Listing 2.39 Complete kv/src/store.rs .
+impl Log {
+/// Removes the records after record `keep`, which ends at byte `length`
+/// of the file. A follower uses this to discard records that were never
+/// committed and that differ from the leader's.
+pub fn truncate(&mut self, keep: u64, length: u64) -> io::Result<()> {
+self.file.set_len(length)?;
+if self.sync {
+self.file.sync_all()?;
+}
+self.next = keep + 1;
+Ok(())
+}
+}
+//! The store: the current value of every key in memory, and the log that
+//! rebuilds it.
+use std::collections::BTreeMap;
+use std::io;
+use std::ops::Bound;
+use std::path::Path;
+use thiserror::Error;
+use crate::log::Log;
+use crate::record::{Change, Record};
+/// The value of a key and the sequence number of the record that wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+pub value: Vec<u8>,
+pub version: u64,
+}
+/// What a write requires of the key's current state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+/// The write is unconditional.
+Always,
+/// The key must not exist.
+Absent,
+/// The key must exist at this version.
+Version(u64),
+}
+/// The result of a `put`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Written {
+pub version: u64,
+/// Whether the key did not exist before.
+pub created: bool,
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+/// One line of a listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+pub key: String,
+pub version: u64,
+pub size: usize,
+}
+#[derive(Debug, Error)]
+pub enum StoreError {
+#[error("the key does not exist")]
+NotFound,
+#[error("the condition on the key's version does not hold")]
+ConditionFailed { current: Option<u64> },
+#[error("the log could not be written: {0}")]
+Log(#[from] io::Error),
+}
+pub struct Store {
+entries: BTreeMap<String, Entry>,
+log: Log,
+}
+impl Store {
+/// Opens the store in `directory` and applies every record of its log.
+/// It returns the store, the number of records applied, and the number
+/// of bytes that were cut from the end of the log.
+pub fn open(directory: &Path, sync: bool) -> io::Result<(Store, usize, u64)> {
+let (log, recovery) = Log::open(directory, sync)?;
+let applied = recovery.records.len();
+let mut entries = BTreeMap::new();
+for record in recovery.records {
+apply(&mut entries, record);
+}
+Ok((Store { entries, log }, applied, recovery.discarded))
+}
+}
+/// Makes the change of one record in the map. Recovery and the write path
+/// both go through this function, so they cannot disagree.
+pub fn apply(entries: &mut BTreeMap<String, Entry>, record: Record) {
+match record.change {
+Change::Put { key, value } => {
+entries.insert(
+key,
+Entry {
+value,
+version: record.sequence,
+},
+);
+}
+Change::Delete { key } => {
+entries.remove(&key);
+}
+}
+}
+impl Store {
+/// Sets the value of a key. The change is in the log before it is in
+/// the map.
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+pub fn put(
+&mut self,
+key: String,
+value: Vec<u8>,
+condition: Condition,
+) -> Result<Written, StoreError> {
+let current = self.version(&key);
+check(condition, current)?;
+let record = self
+.log
+.append(Change::Put { key, value })?;
+let version = record.sequence;
+apply(&mut self.entries, record);
+Ok(Written {
+version,
+created: current.is_none(),
+})
+}
+/// Removes a key.
+pub fn delete(&mut self, key: &str, condition: Condition) -> Result<(), StoreError> {
+let current = self.version(key);
+if current.is_none() {
+return Err(StoreError::NotFound);
+}
+check(condition, current)?;
+let record = self.log.append(Change::Delete {
+key: key.to_owned(),
+})?;
+apply(&mut self.entries, record);
+Ok(())
+}
+fn version(&self, key: &str) -> Option<u64> {
+self.entries
+.get(key)
+.map(|entry| entry.version)
+}
+}
+pub fn check(condition: Condition, current: Option<u64>) -> Result<(), StoreError> {
+let holds = match condition {
+Condition::Always => true,
+Condition::Absent => current.is_none(),
+Condition::Version(version) => current == Some(version),
+};
+holds
+.then_some(())
+.ok_or(StoreError::ConditionFailed { current })
+}
+/// One write of a batch: the change, and the condition it carries.
+pub struct Write {
+pub change: Change,
+pub condition: Condition,
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+}
+impl Store {
+/// Performs several writes with a single wait for the disk. Each write
+/// is checked as if the writes before it in the batch had already
+/// happened. The result of each is returned in the same order.
+pub fn commit(&mut self, writes: Vec<Write>) -> Vec<Result<Written, StoreError>> {
+// The versions that keys will have once the accepted writes of this
+// batch are applied. `None` is a key that a write of the batch deletes.
+let mut pending: BTreeMap<String, Option<u64>> = BTreeMap::new();
+let mut records = Vec::new();
+let mut results = Vec::new();
+let first = self.log.last_sequence() + 1;
+for write in writes {
+let key = match &write.change {
+Change::Put { key, .. } | Change::Delete { key } => key.clone(),
+};
+let current = match pending.get(&key) {
+Some(version) => *version,
+None => self.version(&key),
+};
+let deletes = matches!(write.change, Change::Delete { .. });
+let checked = if deletes && current.is_none() {
+Err(StoreError::NotFound)
+} else {
+check(write.condition, current)
+};
+if let Err(error) = checked {
+results.push(Err(error));
+continue;
+}
+let sequence = first + records.len() as u64;
+let version = if deletes { None } else { Some(sequence) };
+pending.insert(key, version);
+results.push(Ok(Written {
+version: sequence,
+created: current.is_none(),
+}));
+records.push(Record {
+sequence,
+change: write.change,
+});
+}
+// One write and one wait for the disk, for the whole batch.
+if let Err(error) = self.log.append_records(&records) {
+let failure = error.to_string();
+return results
+.into_iter()
+.map(|result| result.and(Err(StoreError::Log(io::Error::other(failure.clone())))))
+.collect();
+}
+for record in records {
+apply(&mut self.entries, record);
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+}
+results
+}
+}
+impl Store {
+pub fn get(&self, key: &str) -> Option<&Entry> {
+self.entries.get(key)
+}
+/// Returns up to `limit` keys that start with `prefix` and sort after
+/// `after`, in order, and whether more keys follow them.
+pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> (Vec<Summary>, bool) {
+page(&self.entries, prefix, after, limit)
+}
+pub fn len(&self) -> usize {
+self.entries.len()
+}
+pub fn is_empty(&self) -> bool {
+self.entries.is_empty()
+}
+/// The sequence number of the last record in the log.
+pub fn last_sequence(&self) -> u64 {
+self.log.last_sequence()
+}
+}
+/// One page of a listing over a map of entries.
+pub fn page(
+entries: &BTreeMap<String, Entry>,
+prefix: &str,
+after: Option<&str>,
+limit: usize,
+) -> (Vec<Summary>, bool) {
+let start = match after {
+Some(key) => Bound::Excluded(key),
+None => Bound::Included(prefix),
+};
+let mut matching = entries
+.range::<str, _>((start, Bound::Unbounded))
+.take_while(|entry| entry.0.starts_with(prefix))
+.map(|(key, entry)| Summary {
+key: key.clone(),
+version: entry.version,
+size: entry.value.len(),
+});
+let page: Vec<Summary> = matching
+.by_ref()
+.take(limit)
+.collect();
+let more = matching.next().is_some();
+(page, more)
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kvd/src/lib.rs
+kvd/src/api.rs
+Listing 2.40 re-exports the shared HTTP error and precondition header helpers from the kvd library root.
+Listing 2.40 Complete kvd/src/lib.rs .
+Listing 2.41 presents the complete RFC 9457 error serialization and If-Match / If-None-Match parsing module in
+kvd/src/api.rs .
+Listing 2.41 Complete kvd/src/api.rs .
+//! The HTTP API of a storage node.
+pub mod api;
+//! The parts of the HTTP API that do not depend on how a node stores its
+//! data: the errors and their responses, and the reading of keys and
+//! conditional headers.
+use axum::Json;
+use axum::http::header::{CONTENT_TYPE, IF_MATCH, IF_NONE_MATCH};
+use axum::http::{HeaderMap, HeaderName, StatusCode};
+use axum::response::{IntoResponse, Response};
+use kv::{Condition, StoreError};
+use serde::Serialize;
+/// The largest value a key may hold.
+pub const MAX_VALUE: usize = 1 << 20;
+pub const MAX_KEY: usize = 256;
+/// The ways a request can fail. Each one is a status code and a sentence.
+pub enum ApiError {
+InvalidKey,
+InvalidHeader(HeaderName),
+NotFound,
+ConditionFailed(Option<u64>),
+Unavailable(String),
+/// The request reached a node that does not serve it. The text names the reason.
+Misdirected(String),
+/// The shard has no leader at the moment. Nothing was changed.
+NoLeader,
+}
+/// The body of an error response, in the format of RFC 9457.
+#[derive(Serialize)]
+struct Problem {
+#[serde(rename = "type")]
+kind: &'static str,
+title: &'static str,
+status: u16,
+#[serde(skip_serializing_if = "String::is_empty")]
+detail: String,
+}
+impl IntoResponse for ApiError {
+fn into_response(self) -> Response {
+let (status, kind, title, detail) = match self {
+ApiError::InvalidKey => (
+StatusCode::BAD_REQUEST,
+"/problems/invalid-key",
+"The key is not valid",
+format!("a key is 1 to {MAX_KEY} characters from A-Z, a-z, 0-9, '.', '_' and '-'"),
+),
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+ApiError::InvalidHeader(name) => (
+StatusCode::BAD_REQUEST,
+"/problems/invalid-header",
+"A request header is not valid",
+format!("{name} must be a version in double quotes, or * where that is allowed"),
+),
+ApiError::NotFound => (
+StatusCode::NOT_FOUND,
+"/problems/key-not-found",
+"The key does not exist",
+String::new(),
+),
+ApiError::ConditionFailed(current) => (
+StatusCode::PRECONDITION_FAILED,
+"/problems/condition-failed",
+"The condition on the key's version does not hold",
+current.map_or("the key does not exist".into(), |version| {
+format!("the key is at version {version}")
+}),
+),
+ApiError::Misdirected(detail) => (
+StatusCode::MISDIRECTED_REQUEST,
+"/problems/not-leader",
+"This node is not the leader",
+detail,
+),
+ApiError::NoLeader => (
+StatusCode::SERVICE_UNAVAILABLE,
+"/problems/no-leader",
+"The shard has no leader at the moment",
+String::new(),
+),
+ApiError::Unavailable(detail) => (
+StatusCode::SERVICE_UNAVAILABLE,
+"/problems/store-unavailable",
+"The node cannot serve the request",
+detail,
+),
+};
+let problem = Problem {
+kind,
+title,
+status: status.as_u16(),
+detail,
+};
+(
+status,
+[(CONTENT_TYPE, "application/problem+json")],
+Json(problem),
+)
+.into_response()
+}
+}
+impl From<StoreError> for ApiError {
+fn from(error: StoreError) -> Self {
+match error {
+StoreError::NotFound => ApiError::NotFound,
+StoreError::ConditionFailed { current } => ApiError::ConditionFailed(current),
+StoreError::Log(error) => ApiError::Unavailable(error.to_string()),
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+}
+}
+}
+/// A version as it appears in `ETag`, `If-Match` and `If-None-Match`.
+pub fn etag(version: u64) -> String {
+format!("\"{version}\"")
+}
+pub fn valid_key(key: &str) -> Result<(), ApiError> {
+let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+let valid = (1..=MAX_KEY).contains(&key.len()) && key.chars().all(allowed);
+valid
+.then_some(())
+.ok_or(ApiError::InvalidKey)
+}
+/// Reads a header that holds a quoted version or `*`.
+pub fn version_header(
+headers: &HeaderMap,
+name: HeaderName,
+) -> Result<Option<Condition>, ApiError> {
+let Some(value) = headers.get(&name) else {
+return Ok(None);
+};
+let Ok(text) = value.to_str() else {
+return Err(ApiError::InvalidHeader(name));
+};
+if text == "*" {
+return Ok(Some(Condition::Absent));
+}
+let version = text
+.strip_prefix("\"")
+.and_then(|rest| rest.strip_suffix("\""))
+.and_then(|digits| digits.parse().ok());
+version
+.map(Condition::Version)
+.map(Some)
+.ok_or(ApiError::InvalidHeader(name))
+}
+/// The condition a write carries: `If-Match: "7"` requires version 7, and
+/// `If-None-Match: *` requires that the key does not exist.
+pub fn write_condition(headers: &HeaderMap) -> Result<Condition, ApiError> {
+match (
+version_header(headers, IF_MATCH)?,
+version_header(headers, IF_NONE_MATCH)?,
+) {
+(Some(Condition::Version(version)), None) => Ok(Condition::Version(version)),
+(None, Some(Condition::Absent)) => Ok(Condition::Absent),
+(None, None) => Ok(Condition::Always),
+(Some(..), ..) => Err(ApiError::InvalidHeader(IF_MATCH)),
+(None, Some(..)) => Err(ApiError::InvalidHeader(IF_NONE_MATCH)),
+}
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kvd/src/main.rs
+Listing 2.42 presents the complete axum HTTP server and blocking WAL dispatch implementation in kvd/src/main.rs .
+Listing 2.42 Complete kvd/src/main.rs .
+//! Command kvd serves a key-value store over HTTP. Every write is in the log
+//! on disk before the response is sent.
+//!
+//! Run it from code/ with:
+//!
+//! cargo run -p kvd -- --listen 0.0.0.0:7001 --data /var/tmp/kvd
+use std::error::Error;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use clap::Parser;
+use kv::{Condition, Store, StoreError, Summary};
+use kvd::api::{ApiError, MAX_VALUE, etag, valid_key, version_header, write_condition};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::task;
+#[derive(Parser)]
+struct Options {
+/// The address to accept connections on.
+#[arg(long, default_value = "127.0.0.1:7001")]
+listen: SocketAddr,
+/// The directory that holds the log.
+#[arg(long, default_value = "data")]
+data: PathBuf,
+/// Respond to a write without waiting for the disk.
+#[arg(long)]
+no_sync: bool,
+}
+/// The store, shared by every request.
+type Shared = Arc<Mutex<Store>>;
+/// Runs a write on a thread that may block. A write waits for the disk, and
+/// a thread that waits must not be one of the threads that serve requests.
+async fn write<T, F>(store: Shared, work: F) -> Result<T, ApiError>
+where
+F: FnOnce(&mut Store) -> Result<T, StoreError> + Send + 'static,
+T: Send + 'static,
+{
+let result = task::spawn_blocking(move || work(&mut store.lock()))
+.await
+.map_err(|error| ApiError::Unavailable(error.to_string()))?;
+Ok(result?)
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+}
+async fn put_key(
+State(store): State<Shared>,
+Path(key): Path<String>,
+headers: HeaderMap,
+body: Bytes,
+) -> Result<Response, ApiError> {
+valid_key(&key)?;
+let condition = write_condition(&headers)?;
+let written = write(store, move |store| store.put(key, body.to_vec(), condition)).await?;
+let status = if written.created {
+StatusCode::CREATED
+} else {
+StatusCode::NO_CONTENT
+};
+Ok((status, [(ETAG, etag(written.version))]).into_response())
+}
+async fn delete_key(
+State(store): State<Shared>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+valid_key(&key)?;
+let condition = write_condition(&headers)?;
+write(store, move |store| store.delete(&key, condition)).await?;
+Ok(StatusCode::NO_CONTENT)
+}
+async fn get_key(
+State(store): State<Shared>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<Response, ApiError> {
+valid_key(&key)?;
+let cached = version_header(&headers, IF_NONE_MATCH)?;
+let entry = store
+.lock()
+.get(&key)
+.cloned()
+.ok_or(ApiError::NotFound)?;
+let tag = [(ETAG, etag(entry.version))];
+if cached == Some(Condition::Version(entry.version)) {
+return Ok((StatusCode::NOT_MODIFIED, tag).into_response());
+}
+Ok((
+tag,
+[(CONTENT_TYPE, "application/octet-stream")],
+entry.value,
+)
+.into_response())
+}
+#[derive(Deserialize)]
+struct ListQuery {
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+#[serde(default)]
+prefix: String,
+after: Option<String>,
+limit: Option<usize>,
+}
+#[derive(Serialize)]
+struct Item {
+key: String,
+version: u64,
+size: usize,
+}
+#[derive(Serialize)]
+struct Page {
+keys: Vec<Item>,
+/// The value of `after` that returns the next page, when there is one.
+next_after: Option<String>,
+}
+async fn list_keys(State(store): State<Shared>, Query(query): Query<ListQuery>) -> Json<Page> {
+let limit = query
+.limit
+.unwrap_or(100)
+.clamp(1, 1000);
+let (page, more) = store
+.lock()
+.list(&query.prefix, query.after.as_deref(), limit);
+let next_after = page
+.last()
+.filter(|_last| more)
+.map(|last| last.key.clone());
+let keys = page
+.into_iter()
+.map(|Summary { key, version, size }| Item { key, version, size })
+.collect();
+Json(Page { keys, next_after })
+}
+#[derive(Serialize)]
+struct Health {
+status: &'static str,
+keys: usize,
+last_sequence: u64,
+}
+async fn health(State(store): State<Shared>) -> Json<Health> {
+let store = store.lock();
+Json(Health {
+status: "ok",
+keys: store.len(),
+last_sequence: store.last_sequence(),
+})
+}
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+let options = Options::parse();
+let (store, applied, discarded) = Store::open(&options.data, !options.no_sync)?;
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+kvctl/src/main.rs
+Listing 2.43 presents the complete external load generator and durability verification client in kvctl/src/main.rs .
+Listing 2.43 Complete kvctl/src/main.rs .
+println!(
+"recovered {} keys from {applied} records, cut {discarded} bytes from the end of the log",
+store.len()
+);
+let routes = Router::new()
+.route("/v1/keys", get(list_keys))
+.route(
+"/v1/keys/{key}",
+get(get_key)
+.put(put_key)
+.delete(delete_key),
+)
+.route("/healthz", get(health))
+.layer(DefaultBodyLimit::max(MAX_VALUE))
+.with_state(Arc::new(Mutex::new(store)));
+let listener = TcpListener::bind(options.listen).await?;
+println!("listening on {}", listener.local_addr()?);
+axum::serve(listener, routes).await?;
+Ok(())
+}
+//! Command kvctl tests a kvd server from another process or another machine.
+//! `load` writes keys and records each write the server acknowledged, and
+//! `verify` reads every recorded key back.
+//!
+//! Run it from code/ with:
+//!
+//! cargo run -p kvctl -- load --server http://127.0.0.1:7001 --count 1000 --acked acked.txt
+//! cargo run -p kvctl -- verify --server http://127.0.0.1:7001 --acked acked.txt
+use std::error::Error;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use clap::{Parser, Subcommand};
+use ureq::Agent;
+#[derive(Parser)]
+struct Options {
+#[command(subcommand)]
+command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+/// Write keys until the count is reached or a write fails.
+Load {
+#[arg(long)]
+server: String,
+#[arg(long, default_value_t = 1000)]
+count: u32,
+/// The file that receives the key of every acknowledged write.
+#[arg(long)]
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+acked: PathBuf,
+},
+/// Read back every key in the file of acknowledged writes.
+Verify {
+#[arg(long)]
+server: String,
+#[arg(long)]
+acked: PathBuf,
+},
+}
+/// Writes `count` keys. A key is recorded in `acked` only after the server
+/// has answered with a success status.
+fn load(agent: &Agent, server: &str, count: u32, acked: &PathBuf) -> Result<(), Box<dyn Error>> {
+let mut file = BufWriter::new(File::create(acked)?);
+let mut written = 0;
+for number in 1..=count {
+let key = format!("key-{number:06}");
+if let Err(error) = agent
+.put(format!("{server}/v1/keys/{key}"))
+.send(format!("value of {key}"))
+{
+println!("write {number} failed: {error}");
+break;
+}
+writeln!(file, "{key}")?;
+written += 1;
+}
+file.flush()?;
+println!("{written} writes acknowledged");
+Ok(())
+}
+/// Reads every acknowledged key and compares the value with the one that
+/// was written.
+fn verify(agent: &Agent, server: &str, acked: &PathBuf) -> Result<(), Box<dyn Error>> {
+let keys = fs::read_to_string(acked)?;
+let (mut found, mut missing) = (0, 0);
+for key in keys.lines() {
+let value = match agent
+.get(format!("{server}/v1/keys/{key}"))
+.call()
+{
+Ok(mut response) => response
+.body_mut()
+.read_to_string()?,
+Err(ureq::Error::StatusCode(404)) => String::new(),
+Err(error) => return Err(error.into()),
+};
+if value == format!("value of {key}") {
+found += 1;
+} else {
+missing += 1;
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+crashsim/src/main.rs
+Listing 2.44 presents the complete byte-truncation and bit-flip crash simulator in crashsim/src/main.rs .
+Listing 2.44 Complete crashsim/src/main.rs .
+}
+println!(
+"{} acknowledged, {found} found, {missing} missing",
+found + missing
+);
+Ok(())
+}
+fn main() -> Result<(), Box<dyn Error>> {
+let agent = Agent::new_with_defaults();
+match Options::parse().command {
+Command::Load {
+server,
+count,
+acked,
+} => load(&agent, &server, count, &acked),
+Command::Verify { server, acked } => verify(&agent, &server, &acked),
+}
+}
+//! Command crashsim checks what the log recovers after a crash in the middle
+//! of a write. It writes a log of 5 records, then damages a copy of it in
+//! every way a crash or a bad disk can: it cuts the copy at every length,
+//! and it flips 1 bit in every byte. After each, it opens the copy and
+//! compares the records that come back with the records that were complete.
+//!
+//! Run it from code/ with:
+//!
+//! cargo run -p crashsim
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::path::Path;
+use std::process;
+use kv::log::FILE_NAME;
+use kv::{Change, Log, Record};
+/// The changes of the test log.
+fn changes() -> Vec<Change> {
+let put = |key: &str, value: &str| Change::Put {
+key: key.into(),
+value: value.into(),
+};
+vec![
+put("user-1", "ada"),
+put("user-2", "grace"),
+put("user-1", "ada lovelace"),
+Change::Delete {
+key: "user-2".into(),
+},
+put("user-3", "barbara"),
+]
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+}
+/// Writes the changes to a log in `directory`. It returns the bytes of the
+/// log and the offset at which each record ends.
+fn build(directory: &Path) -> Result<(Vec<u8>, Vec<usize>), Box<dyn Error>> {
+let mut log = Log::open(directory, false)?.0;
+let mut ends = Vec::new();
+for change in changes() {
+let record = log.append(change)?;
+ends.push(ends.last().copied().unwrap_or(0) + record.encode().len());
+}
+Ok((fs::read(directory.join(FILE_NAME))?, ends))
+}
+/// Replaces the log in `directory` with `bytes` and opens it.
+fn recover(directory: &Path, bytes: &[u8]) -> Result<Vec<Record>, Box<dyn Error>> {
+fs::write(directory.join(FILE_NAME), bytes)?;
+let recovery = Log::open(directory, false)?.1;
+Ok(recovery.records)
+}
+/// Whether `records` are exactly the first `count` changes, in order.
+fn is_prefix(records: &[Record], count: usize) -> bool {
+let expected = changes();
+records.len() == count
+&& records
+.iter()
+.zip(&expected)
+.enumerate()
+.all(|(index, (record, change))| {
+record.sequence == index as u64 + 1 && &record.change == change
+})
+}
+/// Cuts the log at every length and checks that recovery returns the records
+/// that end at or before the cut.
+fn cuts(directory: &Path, log: &[u8], ends: &[usize]) -> Result<(), Box<dyn Error>> {
+for length in 0..=log.len() {
+let complete = ends
+.iter()
+.filter(|&&end| end <= length)
+.count();
+let records = recover(directory, &log[..length])?;
+if !is_prefix(&records, complete) {
+return Err(format!(
+"cut at {length}: expected {complete} records, recovered {}",
+records.len()
+)
+.into());
+}
+}
+println!(
+"cut at every length from 0 to {}: each recovery returned the complete records",
+log.len()
+);
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+let mut first = 0;
+for (count, &end) in ends.iter().enumerate() {
+println!(" lengths {first:3} to {:3}: {count} records", end - 1);
+first = end;
+}
+println!(" length {first:3} : {} records", ends.len());
+Ok(())
+}
+/// Flips 1 bit in each byte in turn and checks that recovery returns the
+/// records before the damaged one.
+fn flips(directory: &Path, log: &[u8], ends: &[usize]) -> Result<(), Box<dyn Error>> {
+for position in 0..log.len() {
+let mut damaged = log.to_vec();
+damaged[position] ^= 0x10;
+let before = ends
+.iter()
+.filter(|&&end| end <= position)
+.count();
+let records = recover(directory, &damaged)?;
+if !is_prefix(&records, before) {
+return Err(format!(
+"flip at {position}: expected {before} records, recovered {}",
+records.len()
+)
+.into());
+}
+}
+println!(
+"1 bit flipped in each of {} bytes: each recovery returned the records before the damage",
+log.len()
+);
+Ok(())
+}
+fn run(directory: &Path) -> Result<(), Box<dyn Error>> {
+let (log, ends) = build(directory)?;
+let boundaries: Vec<String> = ends
+.iter()
+.map(usize::to_string)
+.collect();
+println!(
+"a log of {} records and {} bytes, with records ending at {}",
+ends.len(),
+log.len(),
+boundaries.join(", ")
+);
+cuts(directory, &log, &ends)?;
+flips(directory, &log, &ends)?;
+let records = recover(directory, &log[..ends[1] + 5])?;
+let mut reopened = Log::open(directory, false)?.0;
+let next = reopened.append(Change::Delete {
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+synccost/src/main.rs
+Listing 2.45 presents the complete write versus fsync microbenchmark in synccost/src/main.rs .
+Listing 2.45 Complete synccost/src/main.rs .
+key: "user-1".into(),
+})?;
+println!(
+"after a cut at {}: {} records recovered, and the next record has sequence {}",
+ends[1] + 5,
+records.len(),
+next.sequence
+);
+Ok(())
+}
+fn main() -> Result<(), Box<dyn Error>> {
+let directory = env::temp_dir().join(format!("crashsim-{}", process::id()));
+let result = run(&directory);
+fs::remove_dir_all(&directory)?;
+result
+}
+//! Command synccost measures what it costs to wait for the disk. It appends
+//! the same records to 2 logs, one that calls fsync after each record and
+//! one that does not, and prints the time per record.
+//!
+//! Run it from code/ with:
+//!
+//! cargo run --release -p synccost -- /var/tmp/synccost
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
+use kv::{Change, Log};
+const RECORDS: u32 = 500;
+/// Appends `RECORDS` records of 100 bytes and returns the time it took.
+fn measure(directory: &Path, sync: bool) -> Result<Duration, Box<dyn Error>> {
+let mut log = Log::open(directory, sync)?.0;
+let started = Instant::now();
+for number in 0..RECORDS {
+log.append(Change::Put {
+key: format!("key-{number:06}"),
+value: vec![b'v'; 100],
+})?;
+}
+Ok(started.elapsed())
+}
+fn main() -> Result<(), Box<dyn Error>> {
+let root = env::args()
+.nth(1)
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+2.13 End-to-End Write Lifecycle and Storage-Stack Latency Budget
+A single-node PUT /v1/keys/session:901 request traverses seven software and hardware boundaries inside kvd before
+the client receives 201 Created :
+1. Client to HTTP Ingress ( axum / Tokio): The client transmits the HTTP/1.1 or HTTP/2 request over loopback or
+intra-AZ Ethernet. The Tokio runtime reads the socket via epoll / kqueue and parses the key, headers ( If-Match ),
+and body bytes.
+2. Async-to-Blocking Pool Handoff: Because fdatasync(2) blocks the calling OS thread for several milliseconds,
+kvd dispatches the storage operation onto Tokioʼs dedicated blocking thread pool ( spawn_blocking ), preventing
+reactor starvation for concurrent readers.
+3. Mutex Acquisition and Precondition Check: The worker acquires the Store mutex, verifies any If-Match or If-
+None-Match guard against the in-memory BTreeMap , and assigns the next monotonic sequence .
+4. Record Encoding and CRC-32 Computation: kv::record serializes the length prefix, CRC-32 checksum,
+sequence number, operation tag, key, and value into a contiguous stack or heap buffer.
+5. Kernel Page Cache Write ( write(2) ): The process copies the framed record across the user-kernel boundary into
+the OS page cache ( ~0.003 ms ). At this instant, the bytes reside solely in volatile DRAM.
+6. Durable Storage Barrier ( fdatasync(2) ): The filesystem flushes dirty WAL blocks and any required extent
+metadata through the block layer into the NVMe submission queue, issuing a Force Unit Access (FUA) or volatile
+write-cache flush command to the SSD controller ( ~1.0 to 5.4 ms ).
+7. In-Memory Index Update and HTTP Reply: Only after fdatasync(2) returns 0 does kvd insert the entry into
+BTreeMap , release the mutex, and serialize the 201 Created response with ETag: "<sequence>" .
+HOP SUBSYSTEM / BOUNDARY
+TYPICAL
+P50
+TAIL
+P99 PRIMARY SOURCE OF TAIL LATENCY
+1 Client -> TCP /HTTP Parse (axum) 0.08 ms 0.35
+ms
+Kernel TCP buffer contention, HTTP header allocation
+2 Tokio spawn_blocking Dispatch 0.02 ms 0.20
+ms
+Blocking thread-pool saturation under high concurrency
+3 Store Mutex + BTreeMap Check 0.005 ms 0.05
+ms
+Queueing behind an active writer holding the mutex
+during fsync
+4 Binary Codec + CRC-32 Checksum 0.004 ms 0.02
+ms
+Large value payloads exceeding L1/L2 CPU cache
+.ok_or("usage: synccost <directory>")?;
+for (name, sync) in [("without fsync", false), ("with fsync", true)] {
+let directory = Path::new(&root).join(name.replace(' ', "-"));
+let elapsed = measure(&directory, sync)?;
+let each = elapsed.as_secs_f64() * 1000.0 / f64::from(RECORDS);
+println!(
+"{name:13}: {RECORDS} records in {:8.1} ms, {each:.3} ms per record, {:6.0} records per second",
+elapsed.as_secs_f64() * 1000.0,
+1000.0 / each
+);
+fs::remove_dir_all(&directory)?;
+}
+Ok(())
+}
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+HOP SUBSYSTEM / BOUNDARY
+TYPICAL
+P50
+TAIL
+P99 PRIMARY SOURCE OF TAIL LATENCY
+5 write(2) into Kernel Page Cache 0.003 ms 0.04
+ms
+Dirty-page throttling (vm.dirty_ratio) during memory
+pressure
+6 fdatasync(2) -> Filesystem ->
+NVMe NAND
+1.40 ms 5.80
+ms
+SSD garbage collection, metadata journal commits,
+queue depth spikes
+7 BTreeMap Insert + TCP Response
+Write
+0.05 ms 0.25
+ms
+Nagle/delayed-ACK interaction if TCP_NODELAY is unset
+Total Single-Node Durable PUT 1.56 ms 6.71
+ms
+Physical media flush barrier (> 85% of total latency)
+2.14 ProductionStorage-Engine Case Studies
+Production storage nodes extend the single-file WAL and in-memory index architecture of kvd to handle terabyte-scale
+datasets and bounded recovery times:
+RocksDB (Meta / TiKV / CockroachDB): RocksDB pairs an append-only WAL with an in-memory MemTable (skip list)
+and immutable sorted disk files (SSTables) organized into an LSM-tree. By default, callers choose per-write durability
+via WriteOptions::sync : enabling sync = true flushes the WAL on every commit (matching kvd ), whereas buffered
+WAL mode achieves 10x to 50x higher throughput at the risk of losing recent writes on power failure. RocksDB
+bounds startup recovery time by rotating WAL files whenever a MemTable flushes to Level-0 SSTables, and uses CRC-
+32C hardware instructions ( SSE4.2 / ARMv8 CRC ) to detect torn tails.
+SQLite WAL Mode: Traditional SQLite rollback journals overwrite database pages in place after copying originals out,
+requiring two fsync barriers per transaction. In WAL mode ( PRAGMA journal_mode = WAL ), SQLite appends modified
+pages sequentially to a -wal file while indexing page offsets in a memory-mapped -shm file. Under PRAGMA
+synchronous = FULL , every commit invokes fsync on the -wal file; periodic checkpoints copy committed frames
+back into the main B-tree file and reset the WAL offset to zero.
+BoltDB ( bbolt , used by etcd): Rather than mutating B+Tree pages in place with a separate WAL, bbolt uses copy-
+on-write (CoW) shadow paging. Every write transaction allocates fresh pages from a freelist, writes the modified tree
+path, calls fdatasync(2) on the data pages, and then atomically flips one of two alternating root meta pages ( meta0 /
+meta1 ) protected by FNV-1a checksums and a second fdatasync(2) . Crash recovery requires zero log replay
+because the previous meta page remains intact until the new root is durable.
+PostgreSQL WAL and Full-Page Writes: PostgreSQL writes 8 KiB heap pages on top of filesystems and block
+devices whose atomic sector size is 512 B or 4 KiB . A power loss mid-flush can tear an 8 KiB data page in half,
+leaving an invalid checksum. PostgreSQL prevents torn-page corruption by enabling full_page_writes = on , logging
+the complete 8 KiB image of a page to the WAL the first time it is modified after a checkpoint so crash recovery
+restores the whole page before replaying incremental deltas.
+KEY IDEA
+fdatasync(2) outperforms fsync(2) on preallocated append-only logs. Calling fsync(2) forces the filesystem to
+flush non-essential inode metadata such as modification timestamps ( mtime ) on every write. When a WAL file is
+preallocated or grown in fixed extents, fdatasync(2) flushes only file data and size-critical metadata, cutting per-
+commit NVMe I/O operations by up to half on ext4 and XFS.
+
+Distributed Systems from the Ground Up Chapter 2. Storage Node and Write-Ahead Logging (LLD)
+FurtherReading
+Summary
+EXPERIMENT
+Measure buffered vs. durable throughput on local storage. Execute cargo run --release -p synccost in code/
+with default record sizes and again with 4 KiB and 64 KiB payloads. Compare the throughput ratio between
+write(2) alone and write(2) followed by sync_data() ; observe that fixed flush latency dominates small writes until
+payload sizes exceed several hundred kilobytes.
+COMMON PITFALL
+Retrying fsync(2) after an EIO failure on Linux. Starting with Linux kernel 4.13 , a failed fsync(2) clears the dirty
+bits on affected page-cache pages and reports the error once per open file description. A second fsync(2) call on

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pdf
+book.txt
+book-raw.txt
+ch1-*.txt
+.venv/

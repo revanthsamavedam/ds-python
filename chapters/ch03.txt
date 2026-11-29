@@ -1,0 +1,3096 @@
+the same file descriptor can return 0 even though the data never reached disk. Storage engines must latch a fail-
+stop error state on the first write or fsync error, as implemented in kv::log , and halt further mutations
+immediately.
+T. Pillai et al., “All File Systems Are Not Created Equal: On the Complexity of Crafting Crash-Consistent Applications”,
+OSDI 2014.
+A. Rebello et al., “Can Applications Recover from fsync Failures?”, USENIX ATC 2020.
+C. Mohan et al., “ARIES: A Transaction Recovery Method Supporting Fine-Granularity Locking and Partial Rollbacks
+Using Write-Ahead Logging”, ACM Transactions on Database Systems, 1992.
+A. Petrov, Database Internals, OʼReilly, 2019.
+A storage node maintains a BTreeMap in RAM for low-latency reads and an append-only WAL on disk for durability,
+confirming every write with fsync before modifying memory or acknowledging the client.
+Append-only logging restricts crash damage exclusively to the trailing record, whereas in-place updates risk tearing
+previously committed values.
+Every WAL frame begins with a 4-byte little-endian length and a 4-byte CRC-32 checksum, allowing defensive
+bounds-checked decoding to reject incomplete or corrupted records without panicking.
+Startup recovery scans from offset 0 , retains the valid prefix, truncates any damaged tail via set_len , and
+synchronizes both the log file and its parent directory.
+On NVMe hardware, write copies into the kernel page cache in 0.003 ms , whereas write followed by fsync
+requires 5.4 ms ( 185 records/s ).
+Following any write_all or sync_data error, Log latches a fail-stop flag and rejects all further writes, avoiding the
+hazard of a retried fsync reporting false success after the kernel discards dirty pages.
+A crash between fsync completion and HTTP response transmission produces a durable yet unacknowledged write,
+which clients resolve safely via idempotent or conditional retries.
+Process-kill tests ( SIGKILL ) leave the kernel page cache intact and therefore cannot distinguish durable fsync writes
+from buffered --no-sync writes under power loss.
+
+Chapter 3: Leader-Follower Quorum Replication (LLD)
+03
+Replication
+LEADER-FOLLOWER
+MAJORITY COMMIT INDEX
+commit_seq = median(match_idx)
+LEADER
+#40 #41 #42 #43 #44 #45
+FOLLOWER A
+#40 #41 #42 #43 #44
+FOLLOWER B
+#40 #41 #42
+COMMITTED (2 OF 3)
+The single storage node we implemented in Chapter 2 preserves every acknowledged write across process crashes and
+torn WAL tails. Against the permanent loss of the host itself, or of its storage device, a single node provides zero
+protection: a write-ahead log stored on one disk vanishes when that disk fails. As specified in Chapter 1, surviving the loss
+of any single host, disk, or availability zone requires persisting every acknowledged mutation on at least two independent
+hosts before replying to the caller.
+Copying a log file from one host to another in isolation is trivial. Replication becomes a distributed systems engineering
+problem because messages traverse an asynchronous network that drops, delays, and reorders both requests and replies
+while hosts halt and restart at arbitrary moments. Across all of those faults, every replica must converge to the exact
+same sequence of records in the exact same order. A follower that misses record 7 must not append record 8 on top of
+record 6. A leader whose acknowledgement packet was dropped must neither assume the follower lacks record 7 nor
+assume the follower holds it. A deposed leader returning from a network partition must be prevented from mutating
+followers after a successor has taken over.
+In this chapter, I implement leader-follower quorum replication for a three-replica shard in Rust. A single local rule on the
+follower side resolves missed messages, lost acknowledgements, restarts, and empty replicas uniformly without special-
+case recovery branches. We first specify the Append RPC contract and replica state machine as a pure, network-free
+library crate ( repl ) so we can verify every combination of message and reply loss deterministically in replsim ( 4,096
+fault patterns). We then build the networked storage server kvnode over gRPC ( tonic ) and HTTP ( axum ), and run live
+three-node fault experiments: killing a follower under load, severing quorum, destroying the leaderʼs disk and promoting a
+survivor, and testing term fencing against a returning former leader.
+I N TH I S C H A P TE R , WE C OVE R
+the Append gRPC/Protobuf contract and its last_sequence self-healing reply invariant
+replica state separation: durable WAL records, uncommitted suffix, committed watermark, and monotonic term
+the two-check follower handler ( term fencing and exact previous_sequence continuity)
+leader write serialization ( is_settled ), per-follower replication streams, and the median majority commit rule
+exhaustive deterministic fault simulation across 4,096 message-loss and reply-loss patterns ( replsim )
+kvnode : Protobuf compilation, tonic gRPC service, lock-free network I/O, watch -channel commit notifications,
+and lease-bounded leader reads
+live three-node fault experiments: follower crash and catch-up, quorum loss ( 503 ), permanent leader loss with
+manual promotion, and stale-term fencing ( 421 )
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+3.1 Shard Topology and Replication Invariants
+Each shard consists of three replicas placed across independent failure domains. One replica serves as the leader and
+accepts client mutations; the other two act as followers and persist ordered log batches streamed from the leader. Figure
+3-1 traces the end-to-end synchronous replication write path from client ingress through local WAL durability, parallel
+follower replication, majority commit-index advancement, and in-memory state application.
+Figure 3-1. Leader-Follower Write Replication and Commit Index Advancement.
+App / Edge Client
+PUT k=v · L7 LB
+Awaits ACK
+Leader Node (Term 4)
+Quorum = 2 of 3 replicas
+Append Local WAL
+Assign log idx = 42
+fsync to local disk
+Replicate in Parallel
+Send AppendEntries
+Wait for majority ACK
+Commit & Apply
+commitIndex = 42
+Apply to MemTable
+Reply 200 OK
+2
+4
+Follower Replicas
+Independent failure domains
+Follower A (Fast)
+Append idx=42 + fsync
+ACK in 1.2 ms
+Majority reached (2 of 3)
+Follower B (Slow)
+Network or disk delay
+Applies asynchronously
+Off write critical path
+PUT(k, v)
+1
+200 OK
+5
+Append / ACK
+3
+Async RPC
+Solid: Sync quorum write path (1->5) Dashed: Async slow-follower replication
+The leader persists each write to its local write-ahead log first
+(1-2), then replicates AppendEntries in parallel to all followers (3).
+Once a majority of replicas acknowledge the entry, the leader advances its commit index, applies the
+mutation to the state machine (4), and replies 200 OK (5) without waiting for the slowest follower.
+Figure 3-1 Leader-follower write replication path and majority commit-index advancement across a three-replica shard.
+We enforce four invariants across the replicated shard:
+NO. REPLICATION INVARIANT ARCHITECTURAL GUARANTEE
+0 Every followerʼs log is an exact prefix of its leaderʼs log (identical
+records in identical sequence order, possibly shorter).
+Eliminates gaps, duplicates, and out-of-order
+entries on followers.
+1 The leader acknowledges a write to the client only after at least two
+of the three replicas hold its WAL record durably.
+Preserves every acknowledged write across any
+single-host or single-disk failure.
+2 A replica applies a record to its in-memory BTreeMap only after that
+record is known to reside on a majority of replicas.
+Prevents reads from returning uncommitted data
+that could disappear after a failover.
+3 Every replica rejects any Append RPC carrying a term strictly lower
+than its own local term.
+Fences returning former leaders so stale epochs
+cannot corrupt follower logs.
+In this chapter, an operator appoints the initial leader and manually promotes a follower upon leader failure. In Chapter 4,
+we replace manual promotion with automated Raft leader election built directly onto these log and term mechanisms.
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+gRPC
+proto/store.proto
+repl/src/lib.rs
+repl/src/lib.rs
+3.2Replication Protocol Messages
+The internal replication protocol requires a single RPC, Append , sent from the leader to each follower for both log shipping
+and periodic heartbeats. Listing 3.1 specifies the Replication service contract in proto/store.proto .
+Listing 3.1 Replication service definition in proto/store.proto .
+To keep our core replication logic deterministic and testable without network sockets or Protobuf runtime dependencies,
+we define pure Rust domain types inside the repl library crate and translate at the gRPC boundary in kvnode . Listing 3.2
+declares the kv and standard-library imports of repl/src/lib.rs .
+Listing 3.2 Imports of repl/src/lib.rs .
+Listing 3.3 defines Append and AppendReply . Every request carries the leaderʼs term , the previous_sequence
+immediately preceding the attached records slice, and the leaderʼs current committed_sequence . Every reply returns
+term , a boolean appended indicator, and the followerʼs exact last_sequence after processing the message.
+Listing 3.3 Pure domain message types in repl/src/lib.rs .
+// Sent by the leader of a shard to each follower.
+service Replication {
+// Appends records to the follower's log. A call with no records is a
+// heartbeat: it tells the follower that the leader is alive.
+rpc Append(AppendRequest) returns (AppendResponse);
+}
+message AppendRequest {
+// The shard, named by the last position it owns.
+fixed64 shard = 1;
+// The term of the sender. A follower rejects a leader of an older term.
+uint64 term = 2;
+// The sequence of the record that precedes `records` in the leader's log.
+uint64 previous_sequence = 3;
+repeated Record records = 4;
+// Every record up to this sequence is on a majority of the replicas.
+uint64 committed_sequence = 5;
+// Added for leader election. The term of the record at previous_sequence,
+// and the id of the sender.
+uint64 previous_term = 6;
+uint32 leader = 7;
+}
+message AppendResponse {
+uint64 term = 1;
+// False when the follower's log does not end at `previous_sequence`.
+bool appended = 2;
+// The sequence of the last record in the follower's log.
+uint64 last_sequence = 3;
+}
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
+use kv::{Change, Condition, Entry, Log, Record, StoreError, Summary, apply, check, page};
+/// The message a leader sends to a follower.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Append {
+/// The term of the sender.
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+FIELD CONTRACT AND SEMANTICS
+term Monotonic leadership epoch; followers reject any request with request.term < local.term.
+previous_sequenc
+e
+Leader log index immediately before records[0]; followers append only when their own log ends at this exact
+index.
+records Contiguous suffix of records missing from the follower, or an empty slice for a heartbeat.
+committed_sequen
+ce
+Highest sequence number known by the leader to reside on a majority; followers advance their local BTreeMap
+up to this bound.
+appended true if both term and prefix checks passed; false on any refusal.
+last_sequence Exact end index of the followerʼs WAL after handling the RPC, reported on both acceptance and refusal.
+Reporting last_sequence unconditionally on every reply is the linchpin of the protocol. Rather than answering with a bare
+boolean rejection, the follower tells the leader its exact durable log frontier, allowing the leader to realign its per-follower
+cursor in one round trip.
+3.3Replica State Machine
+A Replica combines its durable WAL ( Log ), an in-memory vector mirroring all WAL records ( records , where sequence
+n resides at index n - 1 ), the BTreeMap<String, Entry> reflecting committed state, and two control integers:
+committed (the highest applied sequence) and term (the highest epoch observed). Figure 3-2 illustrates the separation
+between the committed prefix ( 1 to 7 ) and the uncommitted tail ( 8 and 9 ).
+pub term: u64,
+/// The sequence of the record that precedes `records` in the leader's log.
+pub previous_sequence: u64,
+pub records: Vec<Record>,
+/// Every record up to this sequence is on a majority of the replicas.
+pub committed_sequence: u64,
+}
+/// The follower's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Appended {
+pub term: u64,
+/// False when the follower's log does not end at `previous_sequence`,
+/// or when the sender's term is older than the follower's.
+pub appended: bool,
+/// The sequence of the last record in the follower's log.
+pub last_sequence: u64,
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+Figure 3-2. Replica Log Prefix: Committed & Visible (1..7) vs. Uncommitted Tail (8..9).
+Replica WAL Sequence (Records 1..9)
+Only the majority-committed prefix is applied to the readable key-value map
+#1
+committed
+#2
+committed
+#3
+committed
+#4
+committed
+#5
+committed
+#6
+committed
+#7
+committed
+#8
+pending
+#9
+pending
+Committed on majority (1..7) — applied to entries Uncommitted (8..9)
+entries: BTreeMap (Visible to Reads)
+Contains state of records 1..=7 · Served to get() and list()
+Invisible Suffix
+Records 8..9 await majority ACK
+Separating log persistence from commit visibility prevents clients
+from observing speculative writes that have not reached a majority.
+Records 8 and 9 remain safely buffered in the log until the leader's commit watermark advances past them.
+Figure 3-2 Separation between the committed, visible prefix (records 1 to 7) and the uncommitted tail (records 8 and 9).
+A record becomes committed once a majority of replicas ( 2 of 3 ) have persisted it to disk. Any two of three replicas
+share at least one overlapping member, so a committed record survives the failure of any single host. Keeping
+uncommitted tail records in the WAL without applying them to entries enforces invariant 2: no read can observe a
+mutation that might vanish after a failover. Figure 3-3 maps each data structure inside Replica to the methods that move
+data between disk, log buffer, and committed index.
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+repl/src/lib.rs
+Figure 3-3. On-Disk and In-Memory Data Structures Inside Replica.
+On Disk
+Durable WAL storage
+kv.log
+Append-only WAL
+fsync on every append
+Crash Recovery
+Replayed from byte 0
+on Replica::open()
+In Memory (struct Replica)
+Rebuilt from kv.log on open(); committed starts at 0
+records: Vec<Record>
+Full sequence in RAM
+Indexed 1..=last_seq
+committed: u64
+Starts at 0 -> n
+Majority watermark
+entries: BTreeMap<String, Vec<u8>>
+Applied state for records 1..=committed
+1
+open()
+2
+append()
+3 commit(n) watermark n
+Client Reads: get(key) / list()
+Reads entries exclusively
+4 get() / list()
+On startup, Replica::open() loads kv.log into records with committed
+= 0 so uncommitted entries are never exposed prematurely.
+Calling commit(n) replays records up to n into entries; get() and list() read entries exclusively.
+Figure 3-3 On-disk and in-memory data structures inside Replica and the transitions between them.
+Listing 3.4 implements Replica , Replica::open , commit , and the read methods ( get , list ). Because commit is the
+sole caller of kv::store::apply , no uncommitted record can leak into entries . Notice that Replica::open intentionally
+initializes committed to 0 and leaves entries empty even when kv.log already holds records. Upon restart, a single
+replica cannot determine from its local disk alone which suffix of its log reached a majority before the crash. A follower
+learns the committed frontier from its leaderʼs next Append RPC; a leader re-establishes the committed frontier once
+followers report their last_sequence values.
+Listing 3.4 Replica state machine and committed-only state application in repl/src/lib.rs .
+pub struct Replica {
+log: Log,
+/// Every record of the log, in order. Record `n` is at index `n - 1`.
+records: Vec<Record>,
+/// The result of applying the records up to `committed`.
+entries: BTreeMap<String, Entry>,
+/// The sequence of the last record that is applied to `entries`.
+committed: u64,
+term: u64,
+}
+impl Replica {
+/// Opens the replica in `directory`. Nothing is applied yet: a replica
+/// that has restarted does not know which of its records are committed.
+pub fn open(directory: &Path, sync: bool, term: u64) -> io::Result<Replica> {
+let (log, recovery) = Log::open(directory, sync)?;
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+3.4Follower Rules and Self-Healing Catch-Up
+A follower evaluates every incoming Append message against exactly two sequential preconditions (Figure 3-4):
+PRECONDITION CHECK
+OUTCOME ON
+FAILURE / MATCH FOLLOWER STATE ACTION REPLY RETURNED
+msg.term < self.term Stale leader
+detected
+None appended = false, term =
+self.term, last_sequence
+Ok(Replica {
+log,
+records: recovery.records,
+entries: BTreeMap::new(),
+committed: 0,
+term,
+})
+}
+pub fn term(&self) -> u64 {
+self.term
+}
+pub fn last_sequence(&self) -> u64 {
+self.records.len() as u64
+}
+pub fn committed(&self) -> u64 {
+self.committed
+}
+/// One page of the committed keys.
+pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> (Vec<Summary>, bool) {
+page(&self.entries, prefix, after, limit)
+}
+/// Every record of the log, in order.
+pub fn records(&self) -> &[Record] {
+&self.records
+}
+/// The committed value of a key.
+pub fn get(&self, key: &str) -> Option<&Entry> {
+self.entries.get(key)
+}
+/// Applies the records up to `sequence` that are not applied yet.
+pub fn commit(&mut self, sequence: u64) {
+let until = sequence.min(self.last_sequence());
+while self.committed < until {
+apply(
+&mut self.entries,
+self.records[self.committed as usize].clone(),
+);
+self.committed += 1;
+}
+}
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+repl/src/lib.rs
+PRECONDITION CHECK
+OUTCOME ON
+FAILURE / MATCH FOLLOWER STATE ACTION REPLY RETURNED
+msg.previous_sequence !=
+self.last_sequence()
+Log frontier
+mismatch
+Adopt msg.term appended = false, term =
+self.term, last_sequence
+Both checks pass Exact continuation Adopt msg.term, append_records with
+one fsync,
+commit(msg.committed_sequence)
+appended = true, term =
+self.term, updated
+last_sequence
+Figure 3-4. Two-Check Validation Flow Inside Replica::handle_append.
+Append RPC
+term, prev_seq
+batch, commit
+Check 1: Term
+msg.term >=
+local_term ?
+Check 2: Prefix
+prev_seq ==
+last_seq ?
+Append Batch
+Write + fsync kv.log
+Extend records Vec
+Reject: Stale Term
+appended = false
+Ignore outdated leader
+Reject: Log Gap
+appended = false
+Leader backtracks
+Commit & Reply
+Advance commit watermark
+appended = true
+1 2
+Yes
+3
+Yes
+4
+No No
+Both checks must pass before the follower writes to kv.log or advances its commit watermark.
+Check 1 fences off stale leaders with lower terms; Check 2 guarantees contiguous prefix matching before appending.
+Only when both checks succeed does handle_append persist the batch, advance committed, and reply appended=true.
+Figure 3-4 Sequential term and prefix validation inside Replica::handle_append .
+Listing 3.5 implements Replica::handle_append . Both refusal paths share the refuse closure, returning the followerʼs
+current term and last_sequence . When both checks pass, Log::append_records writes the entire batch with a single
+sync_data call, appends the records to self.records , and invokes self.commit(msg.committed_sequence) (which safely
+clamps to self.last_sequence() if the leaderʼs commit watermark exceeds this followerʼs log length).
+Listing 3.5 Follower handle_append validation and batch persistence in repl/src/lib.rs .
+impl Replica {
+/// Processes a message from a leader.
+pub fn handle_append(&mut self, request: Append) -> io::Result<Appended> {
+let refuse = |replica: &Replica| Appended {
+term: replica.term,
+appended: false,
+last_sequence: replica.last_sequence(),
+};
+if request.term < self.term {
+return Ok(refuse(self));
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+This single exact-continuation check preserves invariant 0 across every network and crash anomaly: restarted followers,
+dropped requests, dropped replies, and brand-new empty replicas. None requires bespoke recovery logic; all reduce to a
+single mismatch where the follower reports its actual last_sequence and the leader resends the missing suffix from that
+exact index. Figure 3-5 contrasts this clean stale-follower catch-up (Mode A) against the split-brain hazard that arises if
+an operator or uncoordinated failover promotes a second leader without consensus term fencing (Mode B).
+}
+self.term = request.term;
+if request.previous_sequence != self.last_sequence() {
+return Ok(refuse(self));
+}
+if !request.records.is_empty() {
+self.log
+.append_records(&request.records)?;
+self.records.extend(request.records);
+}
+self.commit(request.committed_sequence);
+Ok(Appended {
+term: self.term,
+appended: true,
+last_sequence: self.last_sequence(),
+})
+}
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kv/src/log.rs
+kv/src/log.rs
+Figure 3-2. Replication Fault Modes: Stale Follower Catch-Up and Split-Brain Risk.
+Mode A: Stale Follower Catch-Up
+Missing log suffix replicated incrementally from Leader
+Leader WAL (nextIndex[F2] = 41)
+40: k=a 41: k=b 42: k=c 43: k=d
+1 AppendEntries(41..43)
+Lagging Follower B (Prefix Matches Through 40)
+40: k=a 41: ? 42: ? 43: ?
+2
+Converged After Suffix Replay
+Follower syncs 41..43 and rejoins quorum
+Mode B: Partitioned Leader Split-Brain
+Why naive failover fails without consensus fencing
+MINORITY PARTITION (1 of 3)
+Isolated Old Leader A
+Unfenced leader still accepts PUT k=v1
+Divergent write is lost upon heal
+NETWORK PARTITION
+MAJORITY PARTITION (2 of 3)
+Promoted Leader B + Follower C
+Commits PUT k=v2 independently
+Two concurrent writers violate safety
+Motivation for Chapter 4 Consensus
+Quorum elections + monotonic terms fence A
+A lagging follower recovers safely by requesting the missing log suffix
+(1) after its highest matching entry index and rejoining the quorum (2).
+By contrast, a network partition can leave an isolated primary believing it is
+still the leader, requiring Raft terms and quorum voting to fence stale leaders.
+Figure 3-5 Replication fault modes: incremental stale-follower suffix catch-up (Mode A) and split-brain exposure without
+consensus fencing (Mode B).
+Follower batch persistence builds directly on kv::log from Chapter 2. Listing 3.6 recalls the imports of kv/src/log.rs ,
+and Listing 3.7 defines Log::append_records , which verifies contiguous incoming sequence numbering, encodes every
+record in the batch into the file, calls sync_data once for the entire batch, and enforces the same fail-stop latch
+( self.failed = true ) on any I/O error.
+Listing 3.6 Imports of kv/src/log.rs .
+Listing 3.7 Batched follower record persistence in kv/src/log.rs .
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use crate::record::{Change, Decoded, Record};
+impl Log {
+/// Appends records that another node numbered, in one write and with one
+/// wait for the disk. The first record must follow the last record of
+/// this log.
+pub fn append_records(&mut self, records: &[Record]) -> io::Result<()> {
+if self.failed {
+return Err(io::Error::other(
+"the log failed on an earlier write and is closed",
+));
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+WAL
+repl/src/lib.rs
+3.5Leader Proposal,Dispatch,and Majority Commit Rule
+The leader orchestrates three responsibilities: validating and appending local proposals, constructing per-follower catch-
+up or heartbeat messages, and advancing the global commit watermark whenever a majority confirms a sequence
+number.
+Proposing a Record ( propose )
+Because conditional writes ( If-Match and If-None-Match ) evaluate their version preconditions against self.entries ,
+and self.entries contains only committed records, the leader accepts a new write only when self.is_settled() holds
+(every record in the leaderʼs local WAL is already committed). Accepting a second write while an earlier record remained
+uncommitted would evaluate the second precondition against stale state, violating linearizability for conditional updates.
+Listing 3.8 enforces this contract: propose verifies is_settled , rejects Delete on absent keys, validates Condition via
+kv::store::check , appends the record to the leaderʼs local WAL, and pushes it onto self.records without mutating
+self.entries .
+Listing 3.8 Leader proposal validation and local append in repl/src/lib.rs .
+let misplaced = (self.next..)
+.zip(records)
+.find(|(expected, record)| record.sequence != *expected);
+if let Some((expected, record)) = misplaced {
+return Err(io::Error::other(format!(
+"record {} cannot follow record {}",
+record.sequence,
+expected - 1
+)));
+}
+let bytes: Vec<u8> = records
+.iter()
+.flat_map(Record::encode)
+.collect();
+if let Err(error) = self.write(&bytes) {
+self.failed = true;
+return Err(error);
+}
+self.next += records.len() as u64;
+Ok(())
+}
+}
+impl Replica {
+/// Whether every record of the log is committed. A leader accepts a new
+/// write only in this state, so that the condition of the write is
+/// checked against the result of all earlier writes.
+pub fn is_settled(&self) -> bool {
+self.committed == self.last_sequence()
+}
+/// Checks the condition of a write and appends its record to the
+/// leader's log. The record is not applied: it is not committed yet.
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+repl/src/lib.rs
+Serializing writes until settled restricts a single shard to one unbatched commit per replication round trip. Production
+systems can evaluate preconditions against speculative uncommitted tails; in Chapter 6, we recover high write throughput
+cleanly via WAL group commit.
+Constructing Follower Messages ( append_for )
+For each follower, the leader maintains its last reported sequence number ( after ). Listing 3.9 implements append_for ,
+slicing every record after after into an Append request (yielding an empty records vector for heartbeats when the
+follower is caught up) and clamping after to self.last_sequence() in case a newly started leader holds a shorter log
+than a stale hint.
+Listing 3.9 Constructing incremental replication and heartbeat messages in repl/src/lib.rs .
+The Majority Commit Rule ( majority_sequence )
+Given the leaderʼs own last_sequence and each followerʼs reported last_sequence , sorting all replica frontier indices in
+descending order places the highest majority-replicated sequence at index n / 2 (Figure 3-6). For a three-replica shard
+with frontiers [10, 7, 9] , descending sort yields [10, 9, 7] , and index 3 / 2 = 1 selects 9 : at least two replicas hold
+records 1 through 9 , whereas record 10 resides on only one replica and stays uncommitted.
+pub fn propose(&mut self, change: Change, condition: Condition) -> Result<u64, StoreError> {
+let key = match &change {
+Change::Put { key, .. } | Change::Delete { key } => key,
+};
+let current = self
+.entries
+.get(key)
+.map(|entry| entry.version);
+if matches!(change, Change::Delete { .. }) && current.is_none() {
+return Err(StoreError::NotFound);
+}
+check(condition, current)?;
+let record = self.log.append(change)?;
+let sequence = record.sequence;
+self.records.push(record);
+Ok(sequence)
+}
+}
+impl Replica {
+/// The message that brings a follower whose log ends at `follower_last`
+/// up to the end of this log. With nothing to send it is a heartbeat.
+pub fn append_for(&self, follower_last: u64) -> Append {
+let from = follower_last.min(self.last_sequence()) as usize;
+Append {
+term: self.term,
+previous_sequence: from as u64,
+records: self.records[from..].to_vec(),
+committed_sequence: self.committed,
+}
+}
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+repl/src/lib.rs
+replsim/src/main.rs
+Figure 3-6. Majority Commit Rule: Median Frontier Across Three Replicas.
+1. Replica Log Frontiers (Leader = 10, Follower A = 7, Follower B = 9)
+Each cell represents a durable log record; dashed line marks the highest sequence on a majority
+Leader 1 2 3 4 5 6 7 8 9 10 10
+Follower A 1 2 3 4 5 6 7 · · · 7
+Follower B 1 2 3 4 5 6 7 8 9 · 9
+2. Sort Descending & Pick Median
+For N = 3 replicas, majority index is floor(3/2) = 1
+Frontiers
+[10, 7, 9]
+[0]
+10
+[1]
+9
+[2]
+7
+Median = 9
+3. Advance Commit Watermark
+Safe to expose 1..9; record 10 waits for a second copy
+Records 1..9
+Committed
+On >= 2 of 3 nodes
+Record 10
+Uncommitted
+Leader only so far
+Sorting the three replica frontiers [10, 7, 9] descending gives [10,
+9, 7]; the median entry (9) is guaranteed durable on a majority.
+Record 10 exists only on the leader and remains uncommitted until at least one follower acknowledges it.
+Figure 3-6 Median majority commit calculation across three replica log frontiers.
+Listing 3.10 implements majority_sequence generically for any odd or even cluster size n .
+Listing 3.10 Generalized majority commit calculation in repl/src/lib.rs .
+3.6Exhaustive Deterministic Fault Simulation ( replsim )
+Real network faults occur unpredictably and rarely reproduce on demand. Because repl performs zero network I/O, we
+can embed a three-node cluster inside a single deterministic simulator ( replsim ) that controls the fate of every RPC
+exchange: delivered cleanly, request dropped, or request persisted on the follower while its reply is dropped.
+Listing 3.11 declares the imports for replsim/src/main.rs .
+Listing 3.11 Imports of replsim/src/main.rs .
+/// The highest sequence that is stored on a majority, given the last
+/// sequence of every replica, the leader included.
+pub fn majority_sequence(mut last_sequences: Vec<u64>) -> u64 {
+last_sequences.sort_unstable_by(|a, b| b.cmp(a));
+last_sequences
+.get(last_sequences.len() / 2)
+.copied()
+.unwrap_or(0)
+}
+use std::env;
+use std::error::Error;
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+replsim/src/main.rs
+Listing 3.12 defines the in-process Cluster harness with one leader, two followers, per-follower cursor tracking, and a
+three-way fault injector ( Delivery::Ok , DropRequest , DropReply ).
+Listing 3.12 Single-process deterministic cluster harness in replsim/src/main.rs .
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use kv::{Change, Condition};
+use repl::{Replica, majority_sequence};
+/// What happens to one exchange between the leader and a follower.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fate {
+Delivered,
+/// The follower does not receive the message.
+RequestLost,
+/// The follower processes the message, and its answer does not arrive.
+AnswerLost,
+}
+/// A leader, 2 followers, and what the leader knows about each follower.
+struct Cluster {
+leader: Replica,
+followers: Vec<Replica>,
+/// The last sequence each follower has reported.
+reported: Vec<u64>,
+}
+impl Cluster {
+fn open(root: &Path) -> Result<Cluster, Box<dyn Error>> {
+let open = |name: &str| Replica::open(&root.join(name), false, 1);
+Ok(Cluster {
+leader: open("leader")?,
+followers: vec![open("follower-1")?, open("follower-2")?],
+reported: vec![0, 0],
+})
+}
+/// One exchange with a follower: the leader sends what the follower
+/// lacks, as far as it knows, and commits what a majority now holds.
+fn exchange(&mut self, follower: usize, fate: Fate) -> Result<(), Box<dyn Error>> {
+let message = self
+.leader
+.append_for(self.reported[follower]);
+if fate == Fate::RequestLost {
+return Ok(());
+}
+let answer = self.followers[follower].handle_append(message)?;
+if fate == Fate::AnswerLost {
+return Ok(());
+}
+self.reported[follower] = answer.last_sequence;
+let stored = vec![
+self.leader.last_sequence(),
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+replsim/src/main.rs
+Listing 3.13 executes targeted scenarios exercising steady-state replication, single-follower outage and one-round-trip
+catch-up, dropped replies followed by exact-continuation realignment, total quorum loss with deferred commit upon
+recovery, and stale-term rejection.
+Listing 3.13 Scenario verification suite in replsim/src/main.rs .
+self.reported[0],
+self.reported[1],
+];
+self.leader
+.commit(majority_sequence(stored));
+Ok(())
+}
+/// A write: the leader appends the record and makes one exchange with
+/// each follower. It returns whether the write was acknowledged, or
+/// `None` when the leader could not accept it.
+fn write(
+&mut self,
+key: &str,
+value: &str,
+fates: [Fate; 2],
+) -> Result<Option<bool>, Box<dyn Error>> {
+if !self.leader.is_settled() {
+return Ok(None);
+}
+let change = Change::Put {
+key: key.into(),
+value: value.into(),
+};
+let sequence = self
+.leader
+.propose(change, Condition::Always)?;
+self.exchange(0, fates[0])?;
+self.exchange(1, fates[1])?;
+Ok(Some(self.leader.committed() >= sequence))
+}
+/// The last sequence of the leader and of each follower.
+fn lasts(&self) -> [u64; 3] {
+[
+self.leader.last_sequence(),
+self.followers[0].last_sequence(),
+self.followers[1].last_sequence(),
+]
+}
+}
+const BOTH: [Fate; 2] = [Fate::Delivered, Fate::Delivered];
+fn cases(root: &Path) -> Result<(), Box<dyn Error>> {
+let mut cluster = Cluster::open(root)?;
+let show = |cluster: &Cluster| {
+format!(
+"logs end at {:?}, committed {}",
+cluster.lasts(),
+cluster.leader.committed()
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+)
+};
+for key in ["a", "b", "c"] {
+cluster.write(key, "1", BOTH)?;
+}
+println!("3 writes, every message delivered: {}", show(&cluster));
+for key in ["d", "e", "f"] {
+cluster.write(key, "1", [Fate::RequestLost, Fate::Delivered])?;
+}
+println!(
+"3 writes while follower 1 is unreachable: {}",
+show(&cluster)
+);
+cluster.exchange(0, Fate::Delivered)?;
+println!("follower 1 returns, 1 exchange: {}", show(&cluster));
+for key in ["g", "h", "i"] {
+cluster.write(key, "1", [Fate::AnswerLost, Fate::Delivered])?;
+}
+println!(
+"3 writes while the answers of follower 1 are lost: {}",
+show(&cluster)
+);
+println!(
+" the leader believes that the log of follower 1 ends at {}",
+cluster.reported[0]
+);
+cluster.exchange(0, Fate::Delivered)?;
+println!(
+" next exchange: the leader sends records 7 to 9, follower 1 refuses and reports {}",
+cluster.reported[0]
+);
+cluster.exchange(0, Fate::Delivered)?;
+println!(" the exchange after it: {}", show(&cluster));
+let acknowledged =
+cluster.write("j", "1", [Fate::RequestLost, Fate::RequestLost])? == Some(true);
+println!(
+"1 write while both followers are unreachable: acknowledged {acknowledged}, {}",
+show(&cluster)
+);
+println!(
+" the leader reads j as {:?}",
+cluster
+.leader
+.get("j")
+.map(|entry| entry.version)
+);
+let accepted = cluster
+.write("k", "1", [Fate::RequestLost, Fate::RequestLost])?
+.is_some();
+println!(" the leader accepts another write: {accepted}");
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+replsim/src/main.rs
+Listing 3.14 runs an exhaustive sweep over three sequential writes: each write triggers two follower exchanges, and each
+of the six exchanges chooses from four 2-bit fault encodings, covering all 4^6 = 4,096 patterns. After every single
+pattern, the harness asserts invariant 0 (every follower log is a prefix of the leader log) and invariant 1 (every
+acknowledged record exists on at least two replicas), then heals the network and asserts full three-way log equality.
+Listing 3.14 Exhaustive 4,096-pattern fault sweep in replsim/src/main.rs .
+cluster.exchange(1, Fate::Delivered)?;
+println!("follower 2 returns: {}", show(&cluster));
+println!(
+" the leader reads j as {:?}",
+cluster
+.leader
+.get("j")
+.map(|entry| entry.version)
+);
+let mut newer = Replica::open(&root.join("newer"), false, 2)?;
+let answer = newer.handle_append(cluster.leader.append_for(0))?;
+println!(
+"a replica at term 2 receives a message of term 1: appended {}, its term {}",
+answer.appended, answer.term
+);
+Ok(())
+}
+const WRITES: usize = 3;
+/// The fate of exchange number `index` under a pattern: 2 bits for each.
+fn fate(pattern: u32, index: usize) -> Fate {
+match (pattern >> (2 * index)) & 3 {
+0 | 1 => Fate::Delivered,
+2 => Fate::RequestLost,
+3.. => Fate::AnswerLost,
+}
+}
+/// Runs 3 writes under one pattern of losses and checks the replicas. It
+/// returns the number of writes that were acknowledged.
+fn run(root: &Path, pattern: u32) -> Result<usize, Box<dyn Error>> {
+let mut cluster = Cluster::open(root)?;
+let mut acknowledged = Vec::new();
+for number in 0..WRITES {
+let fates = [fate(pattern, 2 * number), fate(pattern, 2 * number + 1)];
+if cluster.write(&format!("key-{number}"), "1", fates)? == Some(true) {
+acknowledged.push(cluster.leader.last_sequence());
+}
+}
+for &sequence in &acknowledged {
+let holders = cluster
+.lasts()
+.iter()
+.filter(|&&last| last >= sequence)
+.count();
+if holders < 2 {
+return Err(format!(
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+replsim/src/main.rs
+Listing 3.15 invokes both the targeted scenarios and the exhaustive 4,096-pattern verification from main .
+Listing 3.15 Entry point of replsim/src/main.rs .
+"pattern {pattern}: record {sequence} was acknowledged and is in {holders} log"
+)
+.into());
+}
+}
+for follower in &cluster.followers {
+if !cluster
+.leader
+.records()
+.starts_with(follower.records())
+{
+return Err(format!(
+"pattern {pattern}: a follower's log is not the beginning of the leader's"
+)
+.into());
+}
+}
+for _ in 0..2 {
+cluster.exchange(0, Fate::Delivered)?;
+cluster.exchange(1, Fate::Delivered)?;
+}
+let [leader, first, second] = cluster.lasts();
+if first != leader || second != leader || !cluster.leader.is_settled() {
+return Err(format!(
+"pattern {pattern}: the logs differ after every message was delivered"
+)
+.into());
+}
+Ok(acknowledged.len())
+}
+fn exhaustive(root: &Path) -> Result<(), Box<dyn Error>> {
+let patterns = 1u32 << (4 * WRITES);
+let mut by_acknowledged = [0; WRITES + 1];
+for pattern in 0..patterns {
+let directory = root.join(format!("pattern-{pattern}"));
+by_acknowledged[run(&directory, pattern)?] += 1;
+fs::remove_dir_all(&directory)?;
+}
+println!("{patterns} patterns of lost messages over {WRITES} writes:");
+println!(" every acknowledged record was in at least 2 of the 3 logs");
+println!(" every follower's log was the beginning of the leader's log");
+println!(" after the losses stopped, the 3 logs were equal and every record was committed");
+for (count, patterns) in by_acknowledged.iter().enumerate() {
+println!(" {count} of {WRITES} writes acknowledged: {patterns} patterns");
+}
+Ok(())
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+Running replsim verifies every invariant across all targeted cases and all 4,096 exhaustive fault patterns:
+OBSERVED OUTPUT VERIFIED PROTOCOL BEHAVIOR
+3 writes while follower 1 is unreachable: logs
+end at [6, 3, 6], committed 6
+Leader plus one surviving follower maintain write availability under
+invariant 1.
+follower 1 returns, 1 exchange: logs end at [6,
+6, 6]
+Leader ships records 4 to 6 in a single batch based on its stored follower
+frontier.
+next exchange: the leader sends records 7 to 9,
+follower 1 refuses and reports 7
+Exact-continuation check rejects duplicate record 7 and realigns the
+leader cursor in one round trip.
+1 write while both followers are unreachable:
+acknowledged false, committed 9
+Single-replica record 10 stays uncommitted and invisible to reads (j
+reads as None).
+follower 2 returns: logs end at [10, 9, 10],
+committed 10
+Uncommitted record 10 commits automatically upon quorum restoration
+even though the original caller received an error.
+a replica at term 2 receives a message of term
+1: appended false
+Term fencing enforces invariant 3 unconditionally.
+4096 patterns of lost messages over 3 writes Invariants 0 and 1 hold across every possible loss permutation, and all
+three replicas converge once delivery resumes.
+fn directory() -> PathBuf {
+env::temp_dir().join(format!("replsim-{}", process::id()))
+}
+fn main() -> Result<(), Box<dyn Error>> {
+let root = directory();
+let result = cases(&root.join("cases")).and_then(|()| exhaustive(&root));
+fs::remove_dir_all(&root)?;
+result
+}
+$ cargo run --release -p replsim
+3 writes, every message delivered: logs end at [3, 3, 3], committed 3
+3 writes while follower 1 is unreachable: logs end at [6, 3, 6], committed 6
+follower 1 returns, 1 exchange: logs end at [6, 6, 6], committed 6
+3 writes while the answers of follower 1 are lost: logs end at [9, 7, 9], committed 9
+the leader believes that the log of follower 1 ends at 6
+next exchange: the leader sends records 7 to 9, follower 1 refuses and reports 7
+the exchange after it: logs end at [9, 9, 9], committed 9
+1 write while both followers are unreachable: acknowledged false, logs end at [10, 9, 9], committed 9
+the leader reads j as None
+the leader accepts another write: false
+follower 2 returns: logs end at [10, 9, 10], committed 10
+the leader reads j as Some(10)
+a replica at term 2 receives a message of term 1: appended false, its term 2
+4096 patterns of lost messages over 3 writes:
+every acknowledged record was in at least 2 of the 3 logs
+every follower's log was the beginning of the leader's log
+after the losses stopped, the 3 logs were equal and every record was committed
+0 of 3 writes acknowledged: 1024 patterns
+1 of 3 writes acknowledged: 1024 patterns
+2 of 3 writes acknowledged: 704 patterns
+3 of 3 writes acknowledged: 1344 patterns
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+Notice the operational consequence of record 10: a write that returned an error during quorum loss remained in the
+leaderʼs WAL and committed later when a follower reconnected. Consequently, clients of a replicated store must treat a
+503 timeout as an indeterminate outcome, identical to a dropped TCP connection, and resolve it via read-after-error or
+idempotent conditional retry.
+3.7Low-Level Architecture of kvnode
+Having verified the pure state machine in repl , we wrap it in a networked server binary kvnode that pairs an external
+HTTP API ( axum ) with an internal gRPC replication service ( tonic ).
+LOW-LEVEL DESIGN: REPLICATION
+Crates
+CRATE KIND RESPONSIBILITIES
+repl library Pure domain messages, Replica, follower handler, leader propose/append_for, and majority_sequence
+replsi
+m
+binary Deterministic fault simulator covering targeted anomalies and 4,096 exhaustive loss patterns
+kvnode binary Networked replica combining rpc (gRPC service), node (leader replication tasks, write/read coordination),
+and main (HTTP API)
+Shared Node State ( kvnode::node::Node )
+FIELD TYPE RESPONSIBILITY
+replica Mutex<Replica> Synchronizes access to the WAL , in-memory log vector, committed BTreeMap, and
+term
+peers Vec<Peer> Tracks each followerʼs gRPC endpoint, last reported sequence, and last contact
+timestamp
+turn tokio::sync::Mutex<(
+)>
+Serializes concurrent client writes so each evaluates preconditions against a settled
+log
+committe
+d
+watch::Sender<u64> Broadcasts commit-index advances to wake awaiting HTTP write handlers
+appended Notify Signals per-follower replication tasks immediately after a local WAL append
+deposed AtomicBool Latched when any follower replies with a strictly higher term, halting stale leader
+writes
+Timing Constants
+CONSTANT VALUE ROLE
+HEARTBEAT 100 ms Idle interval between empty heartbeat RPCs to each follower
+ANSWER 500 ms Per-RPC deadline waiting for a single followerʼs Append reply
+COMMIT 1 s Client write quorum timeout and maximum lease window for serving leader reads
+HTTP ErrorSemantics
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/src/main.rs
+kvnode/src/main.rs
+RUNTIME CONDITION HTTP STATUS
+Client sends PUT, DELETE, or GET to a follower 421 Misdirected Request
+Client writes to a leader deposed by a higher-term reply 421 Misdirected Request
+Proposed record fails to reach a majority within 1 s 503 Service Unavailable
+Client reads from a leader without majority contact in the past 1 s 503 Service Unavailable
+3.8Implementing kvnode
+Listing 3.16 declares the CLI, gRPC, HTTP, and concurrency imports of kvnode/src/main.rs , and Listing 3.17 specifies
+the command-line flags ( --role , --term , --listen , --replication , --follower , --data , --no-sync ).
+Listing 3.16 Imports of kvnode/src/main.rs .
+Listing 3.17 Command-line arguments in kvnode/src/main.rs .
+use std::error::Error;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use clap::{Parser, ValueEnum};
+use kv::{Change, Condition};
+use kvd::api::{ApiError, MAX_VALUE, etag, valid_key, version_header, write_condition};
+use repl::Replica;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tonic::transport::Server;
+use crate::node::Node;
+use crate::rpc::{Follower, ReplicationServer};
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Role {
+Leader,
+Follower,
+}
+#[derive(Parser)]
+struct Options {
+#[arg(long, value_enum)]
+role: Role,
+/// The address of the HTTP API.
+#[arg(long, default_value = "127.0.0.1:7001")]
+listen: SocketAddr,
+/// The address on which a follower accepts records from the leader.
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/build.rs
+kvnode/src/rpc.rs
+Protobuf
+kvnode/src/rpc.rs
+Protobuf Compilation and the gRPC Boundary ( kvnode/src/rpc.rs )
+Cargo compiles proto/store.proto into typed Rust stubs and tonic client/server traits at build time via build.rs
+(requiring protoc on PATH ). Listing 3.18 presents kvnode/build.rs .
+Listing 3.18 Complete kvnode/build.rs .
+Listing 3.19 lists the tonic , kv , and repl imports in kvnode/src/rpc.rs , and Listing 3.20 includes the generated
+Protobuf module.
+Listing 3.19 Imports of kvnode/src/rpc.rs .
+Listing 3.20 Generated module inclusion in kvnode/src/rpc.rs .
+#[arg(long, default_value = "127.0.0.1:7101")]
+replication: SocketAddr,
+/// The replication address of a follower, such as http://127.0.0.1:7102.
+/// Given once for each follower, to the leader.
+#[arg(long = "follower")]
+followers: Vec<String>,
+/// The term this node starts in. A new leader is given a higher term
+/// than the leader it replaces.
+#[arg(long, default_value_t = 1)]
+term: u64,
+#[arg(long, default_value = "data")]
+data: PathBuf,
+/// Respond without waiting for the disk.
+#[arg(long)]
+no_sync: bool,
+}
+//! Generates the Rust types and the gRPC client and server from the schema.
+//! It needs the Protocol Buffers compiler, `protoc`, on the PATH.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+tonic_prost_build::compile_protos("../proto/store.proto")?;
+Ok(())
+}
+use std::sync::Arc;
+use kv::{Change, Record};
+use repl::{Append, Appended};
+use tokio::task;
+use tonic::{Request, Response, Status};
+use crate::node::Node;
+/// The types that `build.rs` generates from `proto/store.proto`. The schema
+/// also defines the ring, which this program does not use.
+#[allow(dead_code)]
+pub mod proto {
+tonic::include_proto!("store.v1");
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/src/rpc.rs
+Listing 3.21 implements bidirectional conversion between generated Protobuf structs and kv / repl domain types. Any
+wire Record missing its oneof change payload is rejected immediately with Status::invalid_argument .
+Listing 3.21 Wire-to-domain conversions in kvnode/src/rpc.rs .
+pub use proto::replication_client::ReplicationClient;
+pub use proto::replication_server::{Replication, ReplicationServer};
+impl From<&Record> for proto::Record {
+fn from(record: &Record) -> Self {
+let change = match record.change.clone() {
+Change::Put { key, value } => proto::record::Change::Put(proto::Put { key, value }),
+Change::Delete { key } => proto::record::Change::Delete(proto::Delete { key }),
+};
+proto::Record {
+sequence: record.sequence,
+change: Some(change),
+}
+}
+}
+impl TryFrom<proto::Record> for Record {
+type Error = Status;
+fn try_from(record: proto::Record) -> Result<Self, Status> {
+let change = match record.change {
+Some(proto::record::Change::Put(put)) => Change::Put {
+key: put.key,
+value: put.value,
+},
+Some(proto::record::Change::Delete(delete)) => Change::Delete { key: delete.key },
+None => return Err(Status::invalid_argument("a record without a change")),
+};
+Ok(Record {
+sequence: record.sequence,
+change,
+})
+}
+}
+impl From<Append> for proto::AppendRequest {
+fn from(message: Append) -> Self {
+proto::AppendRequest {
+shard: 0,
+term: message.term,
+previous_sequence: message.previous_sequence,
+records: message
+.records
+.iter()
+.map(proto::Record::from)
+.collect(),
+committed_sequence: message.committed_sequence,
+// The fields that leader election added are not used by this program.
+previous_term: 0,
+leader: 0,
+}
+}
+}
+impl From<proto::AppendResponse> for Appended {
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+gRPC
+kvnode/src/rpc.rs
+Listing 3.22 implements the follower-side Replication gRPC server. Because Replica::handle_append executes
+synchronous WAL fsync , the handler wraps the critical section inside tokio::task::block_in_place so Tokio can
+migrate sibling async tasks off the blocking worker thread.
+Listing 3.22 Follower-side Append handler in kvnode/src/rpc.rs .
+fn from(answer: proto::AppendResponse) -> Self {
+Appended {
+term: answer.term,
+appended: answer.appended,
+last_sequence: answer.last_sequence,
+}
+}
+}
+/// The server side of `Append`, which a follower runs.
+pub struct Follower {
+pub node: Arc<Node>,
+}
+#[tonic::async_trait]
+impl Replication for Follower {
+async fn append(
+&self,
+request: Request<proto::AppendRequest>,
+) -> Result<Response<proto::AppendResponse>, Status> {
+let request = request.into_inner();
+let records = request
+.records
+.into_iter()
+.map(Record::try_from)
+.collect::<Result<Vec<_>, _>>()?;
+let message = Append {
+term: request.term,
+previous_sequence: request.previous_sequence,
+records,
+committed_sequence: request.committed_sequence,
+};
+// Appending waits for the disk, so it runs where blocking is allowed.
+let answer = task::block_in_place(|| {
+self.node
+.replica
+.lock()
+.handle_append(message)
+})
+.map_err(|error| Status::unavailable(error.to_string()))?;
+Ok(Response::new(proto::AppendResponse {
+term: answer.term,
+appended: answer.appended,
+last_sequence: answer.last_sequence,
+}))
+}
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/src/node.rs
+kvnode/src/node.rs
+Leader Replication Tasks and Lock-Free Network I/O ( kvnode/src/node.rs )
+Figure 3-7 traces the internal concurrency structure of a leader node: HTTP write handlers serialize on turn , append
+locally via propose , wake per-follower background tasks via appended , and await commit advancement on the committed
+watch channel.
+Figure 3-7. Internal Concurrency Architecture of a kvnode Leader.
+Node::write
+Acquires write turn
+Awaits commit
+Replica::propose
+Append + fsync
+Wake tasks
+Follower Task A
+Build Append RPC
+Follower Task B
+Build Append RPC
+Follower 1 (gRPC)
+Persist & ACK seq
+Follower 2 (gRPC)
+Persist & ACK seq
+majority_sequence()
+Records ACKs -> computes median watermark
+committed watch
+Broadcasts new n
+tokio::sync::watch
+HTTP 201 / 204
+Unblocks write()
+Durable on quorum
+1 2
+3
+Append
+4
+ACK seq
+5
+6
+Solid: Write & replication handoffs (1 -> 6) Dashed: Per-follower task status signal
+Each follower runs in its own async task so a slow or partitioned peer never stalls replication to the healthy majority.
+When majority_sequence() advances, the tokio::sync::watch channel wakes Node::write to return HTTP 201/204.
+Figure 3-7 Internal components and write-path handoffs inside a kvnode leader.
+Listing 3.23 imports the async primitives and RPC helpers in kvnode/src/node.rs , and Listing 3.24 defines Role , Peer ,
+Node , and NodeError .
+Listing 3.23 Imports of kvnode/src/node.rs .
+Listing 3.24 Node role, peer tracking, and shared concurrency state in kvnode/src/node.rs .
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use kv::{Change, Condition, Entry, Summary, Written};
+use kvd::api::ApiError;
+use parking_lot::Mutex;
+use repl::{Appended, Replica, majority_sequence};
+use tokio::sync::{Notify, watch};
+use tokio::task;
+use tokio::time::{sleep, timeout};
+use tonic::transport::{Channel, Endpoint};
+use crate::rpc::{ReplicationClient, proto};
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+The leader spawns one dedicated follow task per follower (Listing 3.25). Each loop iteration follows a strict three-phase
+lock discipline:
+/// How often a leader sends a message to a follower that has nothing new to receive.
+const HEARTBEAT: Duration = Duration::from_millis(100);
+/// How long a leader waits for the answer to one message.
+const ANSWER: Duration = Duration::from_millis(500);
+/// How long a write waits for its record to reach a majority.
+const COMMIT: Duration = Duration::from_secs(1);
+/// What the leader knows about one follower.
+pub struct Peer {
+pub address: String,
+/// The last sequence the follower has reported.
+reported: AtomicU64,
+/// When the follower last answered.
+heard: Mutex<Option<Instant>>,
+}
+pub struct Node {
+pub replica: Mutex<Replica>,
+pub leader: bool,
+pub peers: Vec<Peer>,
+/// The sequence the log ended at when the node started. A leader serves
+/// reads once this much is committed.
+ready: u64,
+/// Held by the write that is in progress, so that writes take turns.
+turn: tokio::sync::Mutex<()>,
+/// The committed sequence, for writes that wait for it to advance.
+committed: watch::Sender<u64>,
+/// Signalled when the leader has appended a record.
+appended: Notify,
+/// Set when a follower answers with a newer term: another leader exists.
+deposed: AtomicBool,
+}
+impl Node {
+pub fn new(replica: Replica, leader: bool, followers: Vec<String>) -> Arc<Node> {
+let peer = |address| Peer {
+address,
+reported: AtomicU64::new(0),
+heard: Mutex::new(None),
+};
+Arc::new(Node {
+ready: replica.last_sequence(),
+replica: Mutex::new(replica),
+leader,
+peers: followers
+.into_iter()
+.map(peer)
+.collect(),
+turn: tokio::sync::Mutex::new(()),
+committed: watch::Sender::new(0),
+appended: Notify::new(),
+deposed: AtomicBool::new(false),
+})
+}
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/src/node.rs
+1. Acquire replica briefly to build the next Append request via append_for and immediately release the mutex.
+2. Issue the gRPC Append call over the network with a 500 ms timeout while holding zero locks.
+3. Pass the reply to record ; if the follower still lags behind the leaderʼs WAL, loop immediately without sleeping,
+otherwise await either an appended wakeup or the 100 ms HEARTBEAT timer.
+Releasing the mutex prior to network I/O is critical for fault isolation: a partitioned or hung follower stalls only its own task
+while the surviving follower continues committing writes at full speed.
+Listing 3.25 Per-follower background replication loop in kvnode/src/node.rs .
+Listing 3.26 implements record . If a follower replies with reply.term > local.term , the leader immediately latches
+deposed = true so subsequent client writes receive 421 Misdirected Request . Otherwise, record updates the peerʼs
+last_sequence and contact timestamp, recomputes majority_sequence , calls replica.commit , and publishes the new
+watermark on the committed watch channel.
+Listing 3.26 Recording follower replies, term fencing, and advancing the commit watermark in kvnode/src/node.rs .
+impl Node {
+/// Starts one task for each follower. A task sends the follower what it
+/// lacks, again and again, for as long as the node runs.
+pub fn lead(self: &Arc<Node>) -> Result<(), tonic::transport::Error> {
+for index in 0..self.peers.len() {
+let channel = Endpoint::from_shared(self.peers[index].address.clone())?
+.connect_timeout(ANSWER)
+.connect_lazy();
+tokio::spawn(Arc::clone(self).follow(index, ReplicationClient::new(channel)));
+}
+Ok(())
+}
+async fn follow(self: Arc<Node>, index: usize, mut client: ReplicationClient<Channel>) {
+let peer = &self.peers[index];
+loop {
+let message = self.replica.lock().append_for(
+peer.reported
+.load(Ordering::Relaxed),
+);
+let request = proto::AppendRequest::from(message);
+let answer = timeout(ANSWER, client.append(request)).await;
+// An answer that did not come counts as a peer that is up to date:
+// the next round is a heartbeat, which finds out more.
+let behind = answer
+.ok()
+.and_then(Result::ok)
+.is_some_and(|answer| self.record(peer, answer.into_inner().into()));
+if !behind {
+// Wait for a new record, or send a heartbeat when none comes.
+tokio::select! {
+() = self.appended.notified() => {}
+() = sleep(HEARTBEAT) => {}
+}
+}
+}
+}
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/src/node.rs
+kvnode/src/node.rs
+Leader Write and Lease-Bounded Read Paths
+Listing 3.27 implements Node::write . An HTTP handler acquires the async turn mutex, verifies leadership ( !deposed ),
+waits if necessary for any prior uncommitted record to settle, invokes Replica::propose via block_in_place , notifies all
+follower tasks ( appended.notify_waiters() ), and waits up to COMMIT ( 1 s ) on committed.wait_for(|&c| c >= seq) . If
+quorum does not confirm within 1 s , the handler returns 503 Service Unavailable ; the record remains in the leaderʼs
+WAL and commits automatically once a follower reconnects.
+Listing 3.27 Leader write coordination in kvnode/src/node.rs .
+impl Node {
+/// Takes note of a follower's answer and commits what a majority now
+/// holds. It returns whether the follower still lacks records.
+fn record(&self, peer: &Peer, answer: Appended) -> bool {
+let mut replica = self.replica.lock();
+if answer.term > replica.term() {
+self.deposed
+.store(true, Ordering::Relaxed);
+return false;
+}
+peer.reported
+.store(answer.last_sequence, Ordering::Relaxed);
+*peer.heard.lock() = Some(Instant::now());
+let mut stored: Vec<u64> = self
+.peers
+.iter()
+.map(|peer| {
+peer.reported
+.load(Ordering::Relaxed)
+})
+.collect();
+stored.push(replica.last_sequence());
+replica.commit(majority_sequence(stored));
+self.committed
+.send_replace(replica.committed());
+answer.last_sequence < replica.last_sequence()
+}
+}
+impl Node {
+/// A write on the leader: wait for a turn, append the record, and wait
+/// until a majority of the replicas hold it.
+pub async fn write(&self, change: Change, condition: Condition) -> Result<Written, ApiError> {
+self.must_lead()?;
+let turn = self.turn.lock().await;
+let last = self.replica.lock().last_sequence();
+self.wait_for(last).await?;
+let proposed = task::block_in_place(|| {
+let mut replica = self.replica.lock();
+let created = match &change {
+Change::Put { key, .. } | Change::Delete { key } => replica.get(key).is_none(),
+};
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/src/node.rs
+Listing 3.28 implements Node::get , Node::list , and the must_serve_reads guard. An isolated leader partitioned from
+both followers cannot detect whether an operator or election has appointed a newer leader. must_serve_reads therefore
+requires two conditions before serving reads from RAM: (1) a majority of replicas (the leader plus at least one follower)
+responded within the last COMMIT ( 1 s ) window, and (2) the leaderʼs startup log has fully settled ( committed >=
+initial_last_sequence ) so a restarted leader never returns stale empty responses before re-establishing its commit
+watermark. Bounding stale-read exposure to 1 s assumes no successor leader is promoted sooner than 1 s after the
+old leader loses contact; stricter linearizable reads ( ReadIndex ) confirm quorum on every read at the cost of one network
+round trip.
+Listing 3.28 Leader read path and quorum-contact guard in kvnode/src/node.rs .
+replica
+.propose(change, condition)
+.map(|version| Written { version, created })
+})?;
+self.appended.notify_waiters();
+self.wait_for(proposed.version)
+.await?;
+drop(turn);
+Ok(proposed)
+}
+/// Waits until the record with this sequence is committed.
+async fn wait_for(&self, sequence: u64) -> Result<(), ApiError> {
+let mut committed = self.committed.subscribe();
+let reached = committed.wait_for(|&committed| committed >= sequence);
+let in_time = timeout(COMMIT, reached)
+.await
+.is_ok_and(|reached| reached.is_ok());
+if in_time {
+Ok(())
+} else {
+Err(ApiError::Unavailable(format!(
+"record {sequence} is not on a majority of the replicas"
+)))
+}
+}
+fn must_lead(&self) -> Result<(), ApiError> {
+if !self.leader {
+return Err(ApiError::Misdirected("this node is a follower".into()));
+}
+if self.deposed.load(Ordering::Relaxed) {
+return Err(ApiError::Misdirected(
+"a leader of a newer term exists".into(),
+));
+}
+Ok(())
+}
+}
+impl Node {
+/// A leader serves reads while a majority of the replicas, itself
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+/// included, has answered within the last second, and once everything
+/// its log held at start is committed.
+fn must_serve_reads(&self) -> Result<(), ApiError> {
+self.must_lead()?;
+let recently = |peer: &&Peer| {
+peer.heard
+.lock()
+.is_some_and(|at| at.elapsed() < COMMIT)
+};
+let reachable = 1 + self
+.peers
+.iter()
+.filter(recently)
+.count();
+if 2 * reachable <= self.peers.len() + 1 {
+return Err(ApiError::Unavailable(
+"this leader cannot reach a majority of the replicas".into(),
+));
+}
+if self.replica.lock().committed() < self.ready {
+return Err(ApiError::Unavailable(
+"the records from before the restart are not committed yet".into(),
+));
+}
+Ok(())
+}
+pub fn get(&self, key: &str) -> Result<Entry, ApiError> {
+self.must_serve_reads()?;
+self.replica
+.lock()
+.get(key)
+.cloned()
+.ok_or(ApiError::NotFound)
+}
+pub fn list(
+&self,
+prefix: &str,
+after: Option<&str>,
+limit: usize,
+) -> Result<(Vec<Summary>, bool), ApiError> {
+self.must_serve_reads()?;
+Ok(self
+.replica
+.lock()
+.list(prefix, after, limit))
+}
+/// The last sequence each follower has reported.
+pub fn reported(&self) -> Vec<u64> {
+self.peers
+.iter()
+.map(|peer| {
+peer.reported
+.load(Ordering::Relaxed)
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/src/main.rs
+Wiring the HTTP Surface ( kvnode/src/main.rs )
+The HTTP handlers reuse kvd::api from Chapter 2 for RFC 9457 error formatting and If-Match / If-None-Match
+parsing, forwarding requests directly to Node . Listing 3.29 implements the PUT , DELETE , and GET handlers.
+Listing 3.29 HTTP mutation and point-read handlers in kvnode/src/main.rs .
+})
+.collect()
+}
+}
+async fn put_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+body: Bytes,
+) -> Result<Response, ApiError> {
+valid_key(&key)?;
+let condition = write_condition(&headers)?;
+let written = node
+.write(
+Change::Put {
+key,
+value: body.to_vec(),
+},
+condition,
+)
+.await?;
+let status = if written.created {
+StatusCode::CREATED
+} else {
+StatusCode::NO_CONTENT
+};
+Ok((status, [(ETAG, etag(written.version))]).into_response())
+}
+async fn delete_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+valid_key(&key)?;
+let condition = write_condition(&headers)?;
+node.write(Change::Delete { key }, condition)
+.await?;
+Ok(StatusCode::NO_CONTENT)
+}
+async fn get_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<Response, ApiError> {
+valid_key(&key)?;
+let cached = version_header(&headers, IF_NONE_MATCH)?;
+let entry = node.get(&key)?;
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/src/main.rs
+Listing 3.30 implements prefix listing ( GET /v1/keys ) and the /healthz endpoint exposing role , term , last_sequence ,
+committed , and per-follower match indices.
+Listing 3.30 Prefix-listing and health endpoints in kvnode/src/main.rs .
+let tag = [(ETAG, etag(entry.version))];
+if cached == Some(Condition::Version(entry.version)) {
+return Ok((StatusCode::NOT_MODIFIED, tag).into_response());
+}
+Ok((
+tag,
+[(CONTENT_TYPE, "application/octet-stream")],
+entry.value,
+)
+.into_response())
+}
+#[derive(Deserialize)]
+struct ListQuery {
+#[serde(default)]
+prefix: String,
+after: Option<String>,
+limit: Option<usize>,
+}
+#[derive(Serialize)]
+struct Item {
+key: String,
+version: u64,
+size: usize,
+}
+#[derive(Serialize)]
+struct Page {
+keys: Vec<Item>,
+next_after: Option<String>,
+}
+async fn list_keys(
+State(node): State<Arc<Node>>,
+Query(query): Query<ListQuery>,
+) -> Result<Json<Page>, ApiError> {
+let limit = query
+.limit
+.unwrap_or(100)
+.clamp(1, 1000);
+let (page, more) = node.list(&query.prefix, query.after.as_deref(), limit)?;
+let next_after = if more {
+page.last()
+.map(|last| last.key.clone())
+} else {
+None
+};
+let keys = page
+.into_iter()
+.map(|item| Item {
+key: item.key,
+version: item.version,
+size: item.size,
+})
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/src/main.rs
+Listing 3.31 bootstraps either a follower (starting the tonic gRPC listener alongside HTTP) or a leader (spawning one
+follow task per peer alongside HTTP).
+Listing 3.31 Server bootstrap for leader and follower roles in kvnode/src/main.rs .
+.collect();
+Ok(Json(Page { keys, next_after }))
+}
+#[derive(Serialize)]
+struct Health {
+role: &'static str,
+term: u64,
+last_sequence: u64,
+committed: u64,
+/// The last sequence each follower has reported to this leader.
+followers: Vec<u64>,
+}
+async fn health(State(node): State<Arc<Node>>) -> Json<Health> {
+let replica = node.replica.lock();
+Json(Health {
+role: if node.leader { "leader" } else { "follower" },
+term: replica.term(),
+last_sequence: replica.last_sequence(),
+committed: replica.committed(),
+followers: node.reported(),
+})
+}
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+let options = Options::parse();
+let replica = Replica::open(&options.data, !options.no_sync, options.term)?;
+println!(
+"term {}, log ends at {}",
+replica.term(),
+replica.last_sequence()
+);
+let node = Node::new(replica, options.role == Role::Leader, options.followers);
+match options.role {
+Role::Leader => node.lead()?,
+Role::Follower => {
+let service = ReplicationServer::new(Follower {
+node: Arc::clone(&node),
+});
+tokio::spawn(
+Server::builder()
+.add_service(service)
+.serve(options.replication),
+);
+println!("accepting records on {}", options.replication);
+}
+}
+let routes = Router::new()
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+3.9Live Three-Node Replication Experiments
+We start two followers ( 7002 / 7102 and 7003 / 7103 ) and one leader ( 7001 ), verifying byte-for-byte WAL convergence
+and follower write redirection ( 421 Misdirected Request ):
+All three WAL files match byte for byte. In the following four experiments, all three processes share one local NVMe disk;
+deploying across three separate hosts requires only replacing 127.0.0.1 with each hostʼs network address.
+.route("/v1/keys", get(list_keys))
+.route(
+"/v1/keys/{key}",
+get(get_key)
+.put(put_key)
+.delete(delete_key),
+)
+.route("/healthz", get(health))
+.layer(DefaultBodyLimit::max(MAX_VALUE))
+.with_state(node);
+let listener = TcpListener::bind(options.listen).await?;
+println!("listening on {}", listener.local_addr()?);
+axum::serve(listener, routes).await?;
+Ok(())
+}
+$ ./target/release/kvnode --role follower --listen 127.0.0.1:7002 --replication 127.0.0.1:7102 --data
+/var/tmp/n2 &
+term 1, log ends at 0
+accepting records on 127.0.0.1:7102
+listening on 127.0.0.1:7002
+$ ./target/release/kvnode --role follower --listen 127.0.0.1:7003 --replication 127.0.0.1:7103 --data
+/var/tmp/n3 &
+$ ./target/release/kvnode --role leader --listen 127.0.0.1:7001 --data /var/tmp/n1 \
+--follower http://127.0.0.1:7102 --follower http://127.0.0.1:7103 &
+term 1, log ends at 0
+listening on 127.0.0.1:7001
+$ curl -i -X PUT http://127.0.0.1:7001/v1/keys/user-1 --data-binary 'ada'
+HTTP/1.1 201 Created
+etag: "1"
+content-length: 0
+$ curl -i -X PUT http://127.0.0.1:7002/v1/keys/user-1 --data-binary 'x'
+HTTP/1.1 421 Misdirected Request
+content-type: application/problem+json
+content-length: 117
+{"type":"/problems/not-leader","title":"This node is not the leader","status":421,"detail":"this node is a
+follower"}
+$ for port in 7001 7002 7003; do curl http://127.0.0.1:$port/healthz; echo; done
+{"role":"leader","term":1,"last_sequence":1,"committed":1,"followers":[1,1]}
+{"role":"follower","term":1,"last_sequence":1,"committed":1,"followers":[]}
+{"role":"follower","term":1,"last_sequence":1,"committed":1,"followers":[]}
+$ cmp /var/tmp/n1/kv.log /var/tmp/n2/kv.log && cmp /var/tmp/n1/kv.log /var/tmp/n3/kv.log && echo identical
+identical
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+Experiment 1: Throughput Cost of Synchronous Quorum Replication
+Throughput drops from 185 writes/s (single node, Chapter 2) to 77 writes/s on the same physical disk because every
+write now blocks on two sequential fsync barriers (first on the leader, then on a follower) plus a gRPC round trip.
+Experiment 2: Single Follower Crash and Automatic Catch-Up
+Terminating follower 7002 with SIGKILL mid-load causes zero write errors because the leader and follower 7003
+maintain a 2 of 3 majority. Restarting 7002 automatically ships the 283 missed records in one exchange:
+OBSERVED OUTPUT VERIFIED FAULT-TOLERANCE BEHAVIOR
+400 writes acknowledged Writes complete uninterrupted with one follower down (2 of 3 majority intact).
+"followers":[417,700] Leader preserves the crashed followerʼs exact last known frontier (417).
+term 1, log ends at 417 Restarted follower recovers its intact WAL prefix cleanly.
+"followers":[700,700], identical Leader streams records 418 to 700 automatically with zero operator intervention.
+Experiment 3: Total Quorum Loss ( PC/EC Refusal)
+Killing both followers strips the leader of its majority. Writes time out after 1 s with 503 , subsequent writes reject
+immediately while record 701 stays unsettled, and reads reject with 503 once the quorum contact window expires.
+Restarting a single follower commits record 701 automatically:
+$ time ./target/release/kvctl load --server http://127.0.0.1:7001 --count 300 --acked acked.txt
+300 writes acknowledged
+3.89 s, 77 writes per second
+$ ./target/release/kvctl load --server http://127.0.0.1:7001 --count 400 --acked acked.txt &
+$ kill -9 <pid of the node on port 7002>
+$ curl http://127.0.0.1:7001/healthz
+{"role":"leader","term":1,"last_sequence":435,"committed":434,"followers":[417,434]}
+400 writes acknowledged
+$ curl http://127.0.0.1:7001/healthz
+{"role":"leader","term":1,"last_sequence":700,"committed":700,"followers":[417,700]}
+$ ./target/release/kvnode --role follower --listen 127.0.0.1:7002 --replication 127.0.0.1:7102 --data
+/var/tmp/n2 &
+term 1, log ends at 417
+$ curl http://127.0.0.1:7001/healthz
+{"role":"leader","term":1,"last_sequence":700,"committed":700,"followers":[700,700]}
+$ cmp /var/tmp/n1/kv.log /var/tmp/n2/kv.log && echo identical
+identical
+$ kill -9 <pid of the node on port 7002> <pid of the node on port 7003>
+$ curl -o /dev/null -w '%{http_code} in %{time_total} s\n' -X PUT http://127.0.0.1:7001/v1/keys/alone --data-
+binary 'x'
+503 in 1.011346 s
+$ curl -X PUT http://127.0.0.1:7001/v1/keys/alone2 --data-binary 'x'
+{"type":"/problems/store-unavailable","title":"The node cannot serve the
+request","status":503,"detail":"record 701 is not on a majority of the replicas"}
+$ curl http://127.0.0.1:7001/v1/keys/key-000001
+{"type":"/problems/store-unavailable","title":"The node cannot serve the request","status":503,"detail":"this
+leader cannot reach a majority of the replicas"}
+$ curl http://127.0.0.1:7001/healthz
+{"role":"leader","term":1,"last_sequence":701,"committed":700,"followers":[700,700]}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+OBSERVED OUTPUT VERIFIED CONSISTENCY BEHAVIOR
+503 in 1.011346 s Leader persisted record 701 locally, failed to obtain a second replica within COMMIT, and
+returned 503.
+record 701 is not on a majority Subsequent mutations are rejected while an uncommitted record sits at the tail.
+this leader cannot reach a
+majority
+Leader halts reads rather than risking stale responses on the minority side of a partition.
+"committed":701, GET alone returns
+200
+Quorum restoration commits pending record 701 automatically without client
+retransmission.
+Experiment 4: Permanent Leader Loss, Manual Promotion, and Term Fencing
+Killing the leader under load and moving its data directory away ( mv /var/tmp/n1 /var/tmp/n1.lost ) simulates permanent
+host and disk destruction. We inspect both surviving followers via /healthz , promote the follower with the longest log
+( last_sequence: 228 ) under term 2 , add a fresh replacement follower, and verify every acknowledged write in
+acked.txt :
+OBSERVED OUTPUT VERIFIED FAILOVER PROPERTY
+both followers:
+"last_sequence":228,"committed":227
+Followers persisted record 228 before the old leader died, lagging only on the leaderʼs
+subsequent commit announcement.
+term 2, log ends at 228 Promoted survivor advances the shard epoch to term 2.
+$ ./target/release/kvnode --role follower --listen 127.0.0.1:7003 --replication 127.0.0.1:7103 --data
+/var/tmp/n3 &
+$ curl http://127.0.0.1:7001/healthz
+{"role":"leader","term":1,"last_sequence":701,"committed":701,"followers":[700,701]}
+$ curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1:7001/v1/keys/alone
+200
+$ curl -o /dev/null -w '%{http_code}\n' -X PUT http://127.0.0.1:7001/v1/keys/after --data-binary 'x'
+201
+$ ./target/release/kvctl load --server http://127.0.0.1:7001 --count 2000 --acked acked.txt &
+$ kill -9 <pid of the leader>
+write 229 failed: io: Peer disconnected
+228 writes acknowledged
+$ mv /var/tmp/n1 /var/tmp/n1.lost
+$ for port in 7002 7003; do curl http://127.0.0.1:$port/healthz; echo; done
+{"role":"follower","term":1,"last_sequence":228,"committed":227,"followers":[]}
+{"role":"follower","term":1,"last_sequence":228,"committed":227,"followers":[]}
+$ kill -9 <pid of the node on port 7003>
+$ ./target/release/kvnode --role follower --listen 127.0.0.1:7001 --replication 127.0.0.1:7101 --data
+/var/tmp/n1 &
+$ ./target/release/kvnode --role leader --term 2 --listen 127.0.0.1:7003 --data /var/tmp/n3 \
+--follower http://127.0.0.1:7102 --follower http://127.0.0.1:7101 &
+term 2, log ends at 228
+listening on 127.0.0.1:7003
+$ for port in 7003 7002 7001; do curl http://127.0.0.1:$port/healthz; echo; done
+{"role":"leader","term":2,"last_sequence":228,"committed":228,"followers":[228,228]}
+{"role":"follower","term":2,"last_sequence":228,"committed":228,"followers":[]}
+{"role":"follower","term":2,"last_sequence":228,"committed":228,"followers":[]}
+$ ./target/release/kvctl verify --server http://127.0.0.1:7003 --acked acked.txt
+228 acknowledged, 228 found, 0 missing
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+OBSERVED OUTPUT VERIFIED FAILOVER PROPERTY
+all 3 nodes: term 2, "committed":228 Surviving peer adopts term 2 and the empty replacement node streams all 228
+records automatically.
+228 acknowledged, 228 found, 0
+missing
+Zero acknowledged writes were lost despite permanent destruction of the leader and
+its disk.
+Promoting the follower with the longest log is mandatory: by invariant 1, every acknowledged write resides on at least one
+survivor, so the longer log holds all acknowledged records whereas a shorter survivor could miss the most recent writes.
+Finally, we start a stale term 1 leader against the term 2 followers to verify term fencing:
+Both followers reject the term 1 messages and echo term 2 , causing the stale leader to latch deposed = true and reject
+writes with 421 while the legitimate term 2 leader continues serving traffic uninterrupted.
+3.10Residual Limitations
+Five structural limitations remain in kvnode , each addressed directly in upcoming chapters:
+NO. CURRENT LIMITATION ENGINEERING CONSEQUENCE RESOLUTION
+0 Leader promotion is manual. Shard writes halt after leader failure until an
+operator intervenes, violating our 99.95% availability
+SLO .
+Automated Raft leader election
+(Chapter 4).
+1 A returning former leader
+cannot rejoin with uncommitted
+conflicting tail records.
+Because Append checks only previous_sequence
+(not previous_term), a former leader with a
+divergent tail must wipe its disk before rejoining.
+Per-record term tagging and
+Raft log-matching conflict
+truncation (Chapter 4).
+2 Writes execute strictly one at a
+time (is_settled).
+Single-shard write throughput caps at one write per
+replication round trip (77 writes/s).
+WAL group commit (Chapter 6).
+3 Every replica retains its entire
+WAL in RAM (records:
+Vec<Record>).
+Memory footprint grows linearly with total historical
+mutations.
+Periodic snapshotting and log
+compaction (Chapter 1).
+4 Leader reads rely on a 1 s
+quorum-contact window.
+Linearizability requires that no new leader take over
+within 1 s of partition onset.
+Raft ReadIndex quorum
+heartbeat validation (Chapters 1
+and 4).
+$ ./target/release/kvnode --role leader --term 1 --listen 127.0.0.1:7009 --data /var/tmp/n9 \
+--follower http://127.0.0.1:7102 --follower http://127.0.0.1:7101 &
+$ curl -i -X PUT http://127.0.0.1:7009/v1/keys/stale --data-binary 'x'
+HTTP/1.1 421 Misdirected Request
+content-type: application/problem+json
+content-length: 125
+{"type":"/problems/not-leader","title":"This node is not the leader","status":421,"detail":"a leader of a
+newer term exists"}
+$ curl http://127.0.0.1:7002/healthz
+{"role":"follower","term":2,"last_sequence":228,"committed":228,"followers":[]}
+$ curl -o /dev/null -w '%{http_code}\n' -X PUT http://127.0.0.1:7003/v1/keys/fresh --data-binary 'x'
+201
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+repl/src/lib.rs
+3.11 Complete Source Listings
+Listings 3.32 through 3.37 present the complete source files for the replication library, deterministic fault simulator, and
+kvnode server ( kv::log and kv::store appear in Chapter 2).
+Listing 3.32 presents the complete pure replication state machine ( Append , AppendReply , Replica , handle_append ,
+propose , append_for , and majority_sequence ) in repl/src/lib.rs .
+Listing 3.32 Complete repl/src/lib.rs .
+//! Replication of a log from a leader to its followers.
+//!
+//! A `Replica` is one copy of a shard: a log, and the entries that result
+//! from the records that are known to be on a majority of the copies. The
+//! same type serves as leader and as follower. This module does no I/O on
+//! the network. It builds the messages and processes them, and the caller
+//! carries them between replicas.
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
+use kv::{Change, Condition, Entry, Log, Record, StoreError, Summary, apply, check, page};
+/// The message a leader sends to a follower.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Append {
+/// The term of the sender.
+pub term: u64,
+/// The sequence of the record that precedes `records` in the leader's log.
+pub previous_sequence: u64,
+pub records: Vec<Record>,
+/// Every record up to this sequence is on a majority of the replicas.
+pub committed_sequence: u64,
+}
+/// The follower's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Appended {
+pub term: u64,
+/// False when the follower's log does not end at `previous_sequence`,
+/// or when the sender's term is older than the follower's.
+pub appended: bool,
+/// The sequence of the last record in the follower's log.
+pub last_sequence: u64,
+}
+pub struct Replica {
+log: Log,
+/// Every record of the log, in order. Record `n` is at index `n - 1`.
+records: Vec<Record>,
+/// The result of applying the records up to `committed`.
+entries: BTreeMap<String, Entry>,
+/// The sequence of the last record that is applied to `entries`.
+committed: u64,
+term: u64,
+}
+impl Replica {
+/// Opens the replica in `directory`. Nothing is applied yet: a replica
+/// that has restarted does not know which of its records are committed.
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+pub fn open(directory: &Path, sync: bool, term: u64) -> io::Result<Replica> {
+let (log, recovery) = Log::open(directory, sync)?;
+Ok(Replica {
+log,
+records: recovery.records,
+entries: BTreeMap::new(),
+committed: 0,
+term,
+})
+}
+pub fn term(&self) -> u64 {
+self.term
+}
+pub fn last_sequence(&self) -> u64 {
+self.records.len() as u64
+}
+pub fn committed(&self) -> u64 {
+self.committed
+}
+/// One page of the committed keys.
+pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> (Vec<Summary>, bool) {
+page(&self.entries, prefix, after, limit)
+}
+/// Every record of the log, in order.
+pub fn records(&self) -> &[Record] {
+&self.records
+}
+/// The committed value of a key.
+pub fn get(&self, key: &str) -> Option<&Entry> {
+self.entries.get(key)
+}
+/// Applies the records up to `sequence` that are not applied yet.
+pub fn commit(&mut self, sequence: u64) {
+let until = sequence.min(self.last_sequence());
+while self.committed < until {
+apply(
+&mut self.entries,
+self.records[self.committed as usize].clone(),
+);
+self.committed += 1;
+}
+}
+}
+impl Replica {
+/// Whether every record of the log is committed. A leader accepts a new
+/// write only in this state, so that the condition of the write is
+/// checked against the result of all earlier writes.
+pub fn is_settled(&self) -> bool {
+self.committed == self.last_sequence()
+}
+/// Checks the condition of a write and appends its record to the
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+/// leader's log. The record is not applied: it is not committed yet.
+pub fn propose(&mut self, change: Change, condition: Condition) -> Result<u64, StoreError> {
+let key = match &change {
+Change::Put { key, .. } | Change::Delete { key } => key,
+};
+let current = self
+.entries
+.get(key)
+.map(|entry| entry.version);
+if matches!(change, Change::Delete { .. }) && current.is_none() {
+return Err(StoreError::NotFound);
+}
+check(condition, current)?;
+let record = self.log.append(change)?;
+let sequence = record.sequence;
+self.records.push(record);
+Ok(sequence)
+}
+}
+impl Replica {
+/// The message that brings a follower whose log ends at `follower_last`
+/// up to the end of this log. With nothing to send it is a heartbeat.
+pub fn append_for(&self, follower_last: u64) -> Append {
+let from = follower_last.min(self.last_sequence()) as usize;
+Append {
+term: self.term,
+previous_sequence: from as u64,
+records: self.records[from..].to_vec(),
+committed_sequence: self.committed,
+}
+}
+}
+/// The highest sequence that is stored on a majority, given the last
+/// sequence of every replica, the leader included.
+pub fn majority_sequence(mut last_sequences: Vec<u64>) -> u64 {
+last_sequences.sort_unstable_by(|a, b| b.cmp(a));
+last_sequences
+.get(last_sequences.len() / 2)
+.copied()
+.unwrap_or(0)
+}
+impl Replica {
+/// Processes a message from a leader.
+pub fn handle_append(&mut self, request: Append) -> io::Result<Appended> {
+let refuse = |replica: &Replica| Appended {
+term: replica.term,
+appended: false,
+last_sequence: replica.last_sequence(),
+};
+if request.term < self.term {
+return Ok(refuse(self));
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+replsim/src/main.rs
+Listing 3.33 presents the complete deterministic replication fault simulator in replsim/src/main.rs .
+Listing 3.33 Complete replsim/src/main.rs .
+}
+self.term = request.term;
+if request.previous_sequence != self.last_sequence() {
+return Ok(refuse(self));
+}
+if !request.records.is_empty() {
+self.log
+.append_records(&request.records)?;
+self.records.extend(request.records);
+}
+self.commit(request.committed_sequence);
+Ok(Appended {
+term: self.term,
+appended: true,
+last_sequence: self.last_sequence(),
+})
+}
+}
+//! Command replsim runs a leader and 2 followers in one process and carries
+//! the messages between them by hand, so that it can lose any message it
+//! chooses. It first walks through the cases of the chapter, and then tries
+//! every combination of lost requests and lost answers over 3 writes and
+//! checks what the replicas hold after each.
+//!
+//! Run it from code/ with:
+//!
+//! cargo run --release -p replsim
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use kv::{Change, Condition};
+use repl::{Replica, majority_sequence};
+/// What happens to one exchange between the leader and a follower.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fate {
+Delivered,
+/// The follower does not receive the message.
+RequestLost,
+/// The follower processes the message, and its answer does not arrive.
+AnswerLost,
+}
+/// A leader, 2 followers, and what the leader knows about each follower.
+struct Cluster {
+leader: Replica,
+followers: Vec<Replica>,
+/// The last sequence each follower has reported.
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+reported: Vec<u64>,
+}
+impl Cluster {
+fn open(root: &Path) -> Result<Cluster, Box<dyn Error>> {
+let open = |name: &str| Replica::open(&root.join(name), false, 1);
+Ok(Cluster {
+leader: open("leader")?,
+followers: vec![open("follower-1")?, open("follower-2")?],
+reported: vec![0, 0],
+})
+}
+/// One exchange with a follower: the leader sends what the follower
+/// lacks, as far as it knows, and commits what a majority now holds.
+fn exchange(&mut self, follower: usize, fate: Fate) -> Result<(), Box<dyn Error>> {
+let message = self
+.leader
+.append_for(self.reported[follower]);
+if fate == Fate::RequestLost {
+return Ok(());
+}
+let answer = self.followers[follower].handle_append(message)?;
+if fate == Fate::AnswerLost {
+return Ok(());
+}
+self.reported[follower] = answer.last_sequence;
+let stored = vec![
+self.leader.last_sequence(),
+self.reported[0],
+self.reported[1],
+];
+self.leader
+.commit(majority_sequence(stored));
+Ok(())
+}
+/// A write: the leader appends the record and makes one exchange with
+/// each follower. It returns whether the write was acknowledged, or
+/// `None` when the leader could not accept it.
+fn write(
+&mut self,
+key: &str,
+value: &str,
+fates: [Fate; 2],
+) -> Result<Option<bool>, Box<dyn Error>> {
+if !self.leader.is_settled() {
+return Ok(None);
+}
+let change = Change::Put {
+key: key.into(),
+value: value.into(),
+};
+let sequence = self
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+.leader
+.propose(change, Condition::Always)?;
+self.exchange(0, fates[0])?;
+self.exchange(1, fates[1])?;
+Ok(Some(self.leader.committed() >= sequence))
+}
+/// The last sequence of the leader and of each follower.
+fn lasts(&self) -> [u64; 3] {
+[
+self.leader.last_sequence(),
+self.followers[0].last_sequence(),
+self.followers[1].last_sequence(),
+]
+}
+}
+const BOTH: [Fate; 2] = [Fate::Delivered, Fate::Delivered];
+fn cases(root: &Path) -> Result<(), Box<dyn Error>> {
+let mut cluster = Cluster::open(root)?;
+let show = |cluster: &Cluster| {
+format!(
+"logs end at {:?}, committed {}",
+cluster.lasts(),
+cluster.leader.committed()
+)
+};
+for key in ["a", "b", "c"] {
+cluster.write(key, "1", BOTH)?;
+}
+println!("3 writes, every message delivered: {}", show(&cluster));
+for key in ["d", "e", "f"] {
+cluster.write(key, "1", [Fate::RequestLost, Fate::Delivered])?;
+}
+println!(
+"3 writes while follower 1 is unreachable: {}",
+show(&cluster)
+);
+cluster.exchange(0, Fate::Delivered)?;
+println!("follower 1 returns, 1 exchange: {}", show(&cluster));
+for key in ["g", "h", "i"] {
+cluster.write(key, "1", [Fate::AnswerLost, Fate::Delivered])?;
+}
+println!(
+"3 writes while the answers of follower 1 are lost: {}",
+show(&cluster)
+);
+println!(
+" the leader believes that the log of follower 1 ends at {}",
+cluster.reported[0]
+);
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+cluster.exchange(0, Fate::Delivered)?;
+println!(
+" next exchange: the leader sends records 7 to 9, follower 1 refuses and reports {}",
+cluster.reported[0]
+);
+cluster.exchange(0, Fate::Delivered)?;
+println!(" the exchange after it: {}", show(&cluster));
+let acknowledged =
+cluster.write("j", "1", [Fate::RequestLost, Fate::RequestLost])? == Some(true);
+println!(
+"1 write while both followers are unreachable: acknowledged {acknowledged}, {}",
+show(&cluster)
+);
+println!(
+" the leader reads j as {:?}",
+cluster
+.leader
+.get("j")
+.map(|entry| entry.version)
+);
+let accepted = cluster
+.write("k", "1", [Fate::RequestLost, Fate::RequestLost])?
+.is_some();
+println!(" the leader accepts another write: {accepted}");
+cluster.exchange(1, Fate::Delivered)?;
+println!("follower 2 returns: {}", show(&cluster));
+println!(
+" the leader reads j as {:?}",
+cluster
+.leader
+.get("j")
+.map(|entry| entry.version)
+);
+let mut newer = Replica::open(&root.join("newer"), false, 2)?;
+let answer = newer.handle_append(cluster.leader.append_for(0))?;
+println!(
+"a replica at term 2 receives a message of term 1: appended {}, its term {}",
+answer.appended, answer.term
+);
+Ok(())
+}
+const WRITES: usize = 3;
+/// The fate of exchange number `index` under a pattern: 2 bits for each.
+fn fate(pattern: u32, index: usize) -> Fate {
+match (pattern >> (2 * index)) & 3 {
+0 | 1 => Fate::Delivered,
+2 => Fate::RequestLost,
+3.. => Fate::AnswerLost,
+}
+}
+/// Runs 3 writes under one pattern of losses and checks the replicas. It
+/// returns the number of writes that were acknowledged.
+fn run(root: &Path, pattern: u32) -> Result<usize, Box<dyn Error>> {
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+let mut cluster = Cluster::open(root)?;
+let mut acknowledged = Vec::new();
+for number in 0..WRITES {
+let fates = [fate(pattern, 2 * number), fate(pattern, 2 * number + 1)];
+if cluster.write(&format!("key-{number}"), "1", fates)? == Some(true) {
+acknowledged.push(cluster.leader.last_sequence());
+}
+}
+for &sequence in &acknowledged {
+let holders = cluster
+.lasts()
+.iter()
+.filter(|&&last| last >= sequence)
+.count();
+if holders < 2 {
+return Err(format!(
+"pattern {pattern}: record {sequence} was acknowledged and is in {holders} log"
+)
+.into());
+}
+}
+for follower in &cluster.followers {
+if !cluster
+.leader
+.records()
+.starts_with(follower.records())
+{
+return Err(format!(
+"pattern {pattern}: a follower's log is not the beginning of the leader's"
+)
+.into());
+}
+}
+for _ in 0..2 {
+cluster.exchange(0, Fate::Delivered)?;
+cluster.exchange(1, Fate::Delivered)?;
+}
+let [leader, first, second] = cluster.lasts();
+if first != leader || second != leader || !cluster.leader.is_settled() {
+return Err(format!(
+"pattern {pattern}: the logs differ after every message was delivered"
+)
+.into());
+}
+Ok(acknowledged.len())
+}
+fn exhaustive(root: &Path) -> Result<(), Box<dyn Error>> {
+let patterns = 1u32 << (4 * WRITES);
+let mut by_acknowledged = [0; WRITES + 1];
+for pattern in 0..patterns {
+let directory = root.join(format!("pattern-{pattern}"));
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/Cargo.toml
+kvnode/src/rpc.rs
+Listing 3.34 presents the package manifest and gRPC build dependencies in kvnode/Cargo.toml .
+Listing 3.34 Complete kvnode/Cargo.toml .
+Listing 3.35 presents the complete gRPC service wrapper and Protobuf conversions in kvnode/src/rpc.rs .
+Listing 3.35 Complete kvnode/src/rpc.rs .
+by_acknowledged[run(&directory, pattern)?] += 1;
+fs::remove_dir_all(&directory)?;
+}
+println!("{patterns} patterns of lost messages over {WRITES} writes:");
+println!(" every acknowledged record was in at least 2 of the 3 logs");
+println!(" every follower's log was the beginning of the leader's log");
+println!(" after the losses stopped, the 3 logs were equal and every record was committed");
+for (count, patterns) in by_acknowledged.iter().enumerate() {
+println!(" {count} of {WRITES} writes acknowledged: {patterns} patterns");
+}
+Ok(())
+}
+fn directory() -> PathBuf {
+env::temp_dir().join(format!("replsim-{}", process::id()))
+}
+fn main() -> Result<(), Box<dyn Error>> {
+let root = directory();
+let result = cases(&root.join("cases")).and_then(|()| exhaustive(&root));
+fs::remove_dir_all(&root)?;
+result
+}
+[package]
+name = "kvnode"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+kv.workspace = true
+kvd.workspace = true
+repl.workspace = true
+axum.workspace = true
+clap.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+[build-dependencies]
+tonic-prost-build.workspace = true
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+//! The replication service: the generated gRPC types, the conversion between
+//! them and the types of the `repl` crate, and the server side that a
+//! follower runs.
+use std::sync::Arc;
+use kv::{Change, Record};
+use repl::{Append, Appended};
+use tokio::task;
+use tonic::{Request, Response, Status};
+use crate::node::Node;
+/// The types that `build.rs` generates from `proto/store.proto`. The schema
+/// also defines the ring, which this program does not use.
+#[allow(dead_code)]
+pub mod proto {
+tonic::include_proto!("store.v1");
+}
+pub use proto::replication_client::ReplicationClient;
+pub use proto::replication_server::{Replication, ReplicationServer};
+impl From<&Record> for proto::Record {
+fn from(record: &Record) -> Self {
+let change = match record.change.clone() {
+Change::Put { key, value } => proto::record::Change::Put(proto::Put { key, value }),
+Change::Delete { key } => proto::record::Change::Delete(proto::Delete { key }),
+};
+proto::Record {
+sequence: record.sequence,
+change: Some(change),
+}
+}
+}
+impl TryFrom<proto::Record> for Record {
+type Error = Status;
+fn try_from(record: proto::Record) -> Result<Self, Status> {
+let change = match record.change {
+Some(proto::record::Change::Put(put)) => Change::Put {
+key: put.key,
+value: put.value,
+},
+Some(proto::record::Change::Delete(delete)) => Change::Delete { key: delete.key },
+None => return Err(Status::invalid_argument("a record without a change")),
+};
+Ok(Record {
+sequence: record.sequence,
+change,
+})
+}
+}
+impl From<Append> for proto::AppendRequest {
+fn from(message: Append) -> Self {
+proto::AppendRequest {
+shard: 0,
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+term: message.term,
+previous_sequence: message.previous_sequence,
+records: message
+.records
+.iter()
+.map(proto::Record::from)
+.collect(),
+committed_sequence: message.committed_sequence,
+// The fields that leader election added are not used by this program.
+previous_term: 0,
+leader: 0,
+}
+}
+}
+impl From<proto::AppendResponse> for Appended {
+fn from(answer: proto::AppendResponse) -> Self {
+Appended {
+term: answer.term,
+appended: answer.appended,
+last_sequence: answer.last_sequence,
+}
+}
+}
+/// The server side of `Append`, which a follower runs.
+pub struct Follower {
+pub node: Arc<Node>,
+}
+#[tonic::async_trait]
+impl Replication for Follower {
+async fn append(
+&self,
+request: Request<proto::AppendRequest>,
+) -> Result<Response<proto::AppendResponse>, Status> {
+let request = request.into_inner();
+let records = request
+.records
+.into_iter()
+.map(Record::try_from)
+.collect::<Result<Vec<_>, _>>()?;
+let message = Append {
+term: request.term,
+previous_sequence: request.previous_sequence,
+records,
+committed_sequence: request.committed_sequence,
+};
+// Appending waits for the disk, so it runs where blocking is allowed.
+let answer = task::block_in_place(|| {
+self.node
+.replica
+.lock()
+.handle_append(message)
+})
+.map_err(|error| Status::unavailable(error.to_string()))?;
+Ok(Response::new(proto::AppendResponse {
+term: answer.term,
+appended: answer.appended,
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/src/node.rs
+Listing 3.36 presents the complete leader replication loop, commit broadcaster, and read/write paths in
+kvnode/src/node.rs .
+Listing 3.36 Complete kvnode/src/node.rs .
+last_sequence: answer.last_sequence,
+}))
+}
+}
+//! A node of a replicated shard: a replica, and for a leader the tasks that
+//! keep its followers up to date.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use kv::{Change, Condition, Entry, Summary, Written};
+use kvd::api::ApiError;
+use parking_lot::Mutex;
+use repl::{Appended, Replica, majority_sequence};
+use tokio::sync::{Notify, watch};
+use tokio::task;
+use tokio::time::{sleep, timeout};
+use tonic::transport::{Channel, Endpoint};
+use crate::rpc::{ReplicationClient, proto};
+/// How often a leader sends a message to a follower that has nothing new to receive.
+const HEARTBEAT: Duration = Duration::from_millis(100);
+/// How long a leader waits for the answer to one message.
+const ANSWER: Duration = Duration::from_millis(500);
+/// How long a write waits for its record to reach a majority.
+const COMMIT: Duration = Duration::from_secs(1);
+/// What the leader knows about one follower.
+pub struct Peer {
+pub address: String,
+/// The last sequence the follower has reported.
+reported: AtomicU64,
+/// When the follower last answered.
+heard: Mutex<Option<Instant>>,
+}
+pub struct Node {
+pub replica: Mutex<Replica>,
+pub leader: bool,
+pub peers: Vec<Peer>,
+/// The sequence the log ended at when the node started. A leader serves
+/// reads once this much is committed.
+ready: u64,
+/// Held by the write that is in progress, so that writes take turns.
+turn: tokio::sync::Mutex<()>,
+/// The committed sequence, for writes that wait for it to advance.
+committed: watch::Sender<u64>,
+/// Signalled when the leader has appended a record.
+appended: Notify,
+/// Set when a follower answers with a newer term: another leader exists.
+deposed: AtomicBool,
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+impl Node {
+pub fn new(replica: Replica, leader: bool, followers: Vec<String>) -> Arc<Node> {
+let peer = |address| Peer {
+address,
+reported: AtomicU64::new(0),
+heard: Mutex::new(None),
+};
+Arc::new(Node {
+ready: replica.last_sequence(),
+replica: Mutex::new(replica),
+leader,
+peers: followers
+.into_iter()
+.map(peer)
+.collect(),
+turn: tokio::sync::Mutex::new(()),
+committed: watch::Sender::new(0),
+appended: Notify::new(),
+deposed: AtomicBool::new(false),
+})
+}
+}
+impl Node {
+/// Starts one task for each follower. A task sends the follower what it
+/// lacks, again and again, for as long as the node runs.
+pub fn lead(self: &Arc<Node>) -> Result<(), tonic::transport::Error> {
+for index in 0..self.peers.len() {
+let channel = Endpoint::from_shared(self.peers[index].address.clone())?
+.connect_timeout(ANSWER)
+.connect_lazy();
+tokio::spawn(Arc::clone(self).follow(index, ReplicationClient::new(channel)));
+}
+Ok(())
+}
+async fn follow(self: Arc<Node>, index: usize, mut client: ReplicationClient<Channel>) {
+let peer = &self.peers[index];
+loop {
+let message = self.replica.lock().append_for(
+peer.reported
+.load(Ordering::Relaxed),
+);
+let request = proto::AppendRequest::from(message);
+let answer = timeout(ANSWER, client.append(request)).await;
+// An answer that did not come counts as a peer that is up to date:
+// the next round is a heartbeat, which finds out more.
+let behind = answer
+.ok()
+.and_then(Result::ok)
+.is_some_and(|answer| self.record(peer, answer.into_inner().into()));
+if !behind {
+// Wait for a new record, or send a heartbeat when none comes.
+tokio::select! {
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+() = self.appended.notified() => {}
+() = sleep(HEARTBEAT) => {}
+}
+}
+}
+}
+}
+impl Node {
+/// Takes note of a follower's answer and commits what a majority now
+/// holds. It returns whether the follower still lacks records.
+fn record(&self, peer: &Peer, answer: Appended) -> bool {
+let mut replica = self.replica.lock();
+if answer.term > replica.term() {
+self.deposed
+.store(true, Ordering::Relaxed);
+return false;
+}
+peer.reported
+.store(answer.last_sequence, Ordering::Relaxed);
+*peer.heard.lock() = Some(Instant::now());
+let mut stored: Vec<u64> = self
+.peers
+.iter()
+.map(|peer| {
+peer.reported
+.load(Ordering::Relaxed)
+})
+.collect();
+stored.push(replica.last_sequence());
+replica.commit(majority_sequence(stored));
+self.committed
+.send_replace(replica.committed());
+answer.last_sequence < replica.last_sequence()
+}
+}
+impl Node {
+/// A write on the leader: wait for a turn, append the record, and wait
+/// until a majority of the replicas hold it.
+pub async fn write(&self, change: Change, condition: Condition) -> Result<Written, ApiError> {
+self.must_lead()?;
+let turn = self.turn.lock().await;
+let last = self.replica.lock().last_sequence();
+self.wait_for(last).await?;
+let proposed = task::block_in_place(|| {
+let mut replica = self.replica.lock();
+let created = match &change {
+Change::Put { key, .. } | Change::Delete { key } => replica.get(key).is_none(),
+};
+replica
+.propose(change, condition)
+.map(|version| Written { version, created })
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+})?;
+self.appended.notify_waiters();
+self.wait_for(proposed.version)
+.await?;
+drop(turn);
+Ok(proposed)
+}
+/// Waits until the record with this sequence is committed.
+async fn wait_for(&self, sequence: u64) -> Result<(), ApiError> {
+let mut committed = self.committed.subscribe();
+let reached = committed.wait_for(|&committed| committed >= sequence);
+let in_time = timeout(COMMIT, reached)
+.await
+.is_ok_and(|reached| reached.is_ok());
+if in_time {
+Ok(())
+} else {
+Err(ApiError::Unavailable(format!(
+"record {sequence} is not on a majority of the replicas"
+)))
+}
+}
+fn must_lead(&self) -> Result<(), ApiError> {
+if !self.leader {
+return Err(ApiError::Misdirected("this node is a follower".into()));
+}
+if self.deposed.load(Ordering::Relaxed) {
+return Err(ApiError::Misdirected(
+"a leader of a newer term exists".into(),
+));
+}
+Ok(())
+}
+}
+impl Node {
+/// A leader serves reads while a majority of the replicas, itself
+/// included, has answered within the last second, and once everything
+/// its log held at start is committed.
+fn must_serve_reads(&self) -> Result<(), ApiError> {
+self.must_lead()?;
+let recently = |peer: &&Peer| {
+peer.heard
+.lock()
+.is_some_and(|at| at.elapsed() < COMMIT)
+};
+let reachable = 1 + self
+.peers
+.iter()
+.filter(recently)
+.count();
+if 2 * reachable <= self.peers.len() + 1 {
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+kvnode/src/main.rs
+Listing 3.37 presents the complete HTTP server entry point and CLI runner in kvnode/src/main.rs .
+Listing 3.37 Complete kvnode/src/main.rs .
+return Err(ApiError::Unavailable(
+"this leader cannot reach a majority of the replicas".into(),
+));
+}
+if self.replica.lock().committed() < self.ready {
+return Err(ApiError::Unavailable(
+"the records from before the restart are not committed yet".into(),
+));
+}
+Ok(())
+}
+pub fn get(&self, key: &str) -> Result<Entry, ApiError> {
+self.must_serve_reads()?;
+self.replica
+.lock()
+.get(key)
+.cloned()
+.ok_or(ApiError::NotFound)
+}
+pub fn list(
+&self,
+prefix: &str,
+after: Option<&str>,
+limit: usize,
+) -> Result<(Vec<Summary>, bool), ApiError> {
+self.must_serve_reads()?;
+Ok(self
+.replica
+.lock()
+.list(prefix, after, limit))
+}
+/// The last sequence each follower has reported.
+pub fn reported(&self) -> Vec<u64> {
+self.peers
+.iter()
+.map(|peer| {
+peer.reported
+.load(Ordering::Relaxed)
+})
+.collect()
+}
+}
+//! Command kvnode is a storage node that replicates its log. One node of a
+//! shard is started as the leader, with the addresses of its followers, and
+//! the others as followers. The leader serves the HTTP API and acknowledges
+//! a write when a majority of the nodes hold its record.
+//!
+//! Run 3 nodes from code/ with:
+//!
+//! cargo run -p kvnode -- --role follower --listen 127.0.0.1:7002 --replication 127.0.0.1:7102 --data
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+/var/tmp/n2
+//! cargo run -p kvnode -- --role follower --listen 127.0.0.1:7003 --replication 127.0.0.1:7103 --data
+/var/tmp/n3
+//! cargo run -p kvnode -- --role leader --listen 127.0.0.1:7001 --data /var/tmp/n1 \
+//! --follower http://127.0.0.1:7102 --follower http://127.0.0.1:7103
+mod node;
+mod rpc;
+use std::error::Error;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use clap::{Parser, ValueEnum};
+use kv::{Change, Condition};
+use kvd::api::{ApiError, MAX_VALUE, etag, valid_key, version_header, write_condition};
+use repl::Replica;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tonic::transport::Server;
+use crate::node::Node;
+use crate::rpc::{Follower, ReplicationServer};
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Role {
+Leader,
+Follower,
+}
+#[derive(Parser)]
+struct Options {
+#[arg(long, value_enum)]
+role: Role,
+/// The address of the HTTP API.
+#[arg(long, default_value = "127.0.0.1:7001")]
+listen: SocketAddr,
+/// The address on which a follower accepts records from the leader.
+#[arg(long, default_value = "127.0.0.1:7101")]
+replication: SocketAddr,
+/// The replication address of a follower, such as http://127.0.0.1:7102.
+/// Given once for each follower, to the leader.
+#[arg(long = "follower")]
+followers: Vec<String>,
+/// The term this node starts in. A new leader is given a higher term
+/// than the leader it replaces.
+#[arg(long, default_value_t = 1)]
+term: u64,
+#[arg(long, default_value = "data")]
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+data: PathBuf,
+/// Respond without waiting for the disk.
+#[arg(long)]
+no_sync: bool,
+}
+async fn put_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+body: Bytes,
+) -> Result<Response, ApiError> {
+valid_key(&key)?;
+let condition = write_condition(&headers)?;
+let written = node
+.write(
+Change::Put {
+key,
+value: body.to_vec(),
+},
+condition,
+)
+.await?;
+let status = if written.created {
+StatusCode::CREATED
+} else {
+StatusCode::NO_CONTENT
+};
+Ok((status, [(ETAG, etag(written.version))]).into_response())
+}
+async fn delete_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+valid_key(&key)?;
+let condition = write_condition(&headers)?;
+node.write(Change::Delete { key }, condition)
+.await?;
+Ok(StatusCode::NO_CONTENT)
+}
+async fn get_key(
+State(node): State<Arc<Node>>,
+Path(key): Path<String>,
+headers: HeaderMap,
+) -> Result<Response, ApiError> {
+valid_key(&key)?;
+let cached = version_header(&headers, IF_NONE_MATCH)?;
+let entry = node.get(&key)?;
+let tag = [(ETAG, etag(entry.version))];
+if cached == Some(Condition::Version(entry.version)) {
+return Ok((StatusCode::NOT_MODIFIED, tag).into_response());
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+Ok((
+tag,
+[(CONTENT_TYPE, "application/octet-stream")],
+entry.value,
+)
+.into_response())
+}
+#[derive(Deserialize)]
+struct ListQuery {
+#[serde(default)]
+prefix: String,
+after: Option<String>,
+limit: Option<usize>,
+}
+#[derive(Serialize)]
+struct Item {
+key: String,
+version: u64,
+size: usize,
+}
+#[derive(Serialize)]
+struct Page {
+keys: Vec<Item>,
+next_after: Option<String>,
+}
+async fn list_keys(
+State(node): State<Arc<Node>>,
+Query(query): Query<ListQuery>,
+) -> Result<Json<Page>, ApiError> {
+let limit = query
+.limit
+.unwrap_or(100)
+.clamp(1, 1000);
+let (page, more) = node.list(&query.prefix, query.after.as_deref(), limit)?;
+let next_after = if more {
+page.last()
+.map(|last| last.key.clone())
+} else {
+None
+};
+let keys = page
+.into_iter()
+.map(|item| Item {
+key: item.key,
+version: item.version,
+size: item.size,
+})
+.collect();
+Ok(Json(Page { keys, next_after }))
+}
+#[derive(Serialize)]
+struct Health {
+role: &'static str,
+term: u64,
+last_sequence: u64,
+committed: u64,
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+/// The last sequence each follower has reported to this leader.
+followers: Vec<u64>,
+}
+async fn health(State(node): State<Arc<Node>>) -> Json<Health> {
+let replica = node.replica.lock();
+Json(Health {
+role: if node.leader { "leader" } else { "follower" },
+term: replica.term(),
+last_sequence: replica.last_sequence(),
+committed: replica.committed(),
+followers: node.reported(),
+})
+}
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+let options = Options::parse();
+let replica = Replica::open(&options.data, !options.no_sync, options.term)?;
+println!(
+"term {}, log ends at {}",
+replica.term(),
+replica.last_sequence()
+);
+let node = Node::new(replica, options.role == Role::Leader, options.followers);
+match options.role {
+Role::Leader => node.lead()?,
+Role::Follower => {
+let service = ReplicationServer::new(Follower {
+node: Arc::clone(&node),
+});
+tokio::spawn(
+Server::builder()
+.add_service(service)
+.serve(options.replication),
+);
+println!("accepting records on {}", options.replication);
+}
+}
+let routes = Router::new()
+.route("/v1/keys", get(list_keys))
+.route(
+"/v1/keys/{key}",
+get(get_key)
+.put(put_key)
+.delete(delete_key),
+)
+.route("/healthz", get(health))
+.layer(DefaultBodyLimit::max(MAX_VALUE))
+.with_state(node);
+let listener = TcpListener::bind(options.listen).await?;
+println!("listening on {}", listener.local_addr()?);
+axum::serve(listener, routes).await?;
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+3.12 End-to-End Quorum Write Lifecycle and Cross-AZHop Breakdown
+Adding three-way leader-follower replication transforms a single-host PUT into a coordinated multi-AZ distributed
+transaction. Tracing a PUT /v1/keys/acct:774 through kvnode exposes each network and storage hop on the critical
+path:
+1. Client to Shard Leader HTTP Ingress: The client submits the write over a persistent TCP/HTTP connection to the
+leader in AZ-1.
+2. Leader Local WAL Append and fsync : The leader checks is_settled , validates preconditions, assigns sequence
+= N , appends the record to its local WAL, and calls fdatasync(2) .
+3. Parallel Cross-AZ gRPC Append Fan-Out: The leader releases its replica mutex and dispatches Append RPCs
+concurrently over persistent HTTP/2 gRPC channels to Follower A (AZ-2) and Follower B (AZ-3).
+4. Follower Validation, WAL Append, and fsync : Each follower verifies request.term >= local.term and
+request.previous_sequence == local.last_sequence , appends the record slice to its local WAL, invokes
+fdatasync(2) , and replies with its updated last_sequence .
+5. Quorum Convergence ( majority_sequence ): As soon as the first follower reply arrives (yielding 2 of 3 durable
+copies: leader plus fastest follower), the leader computes majority_sequence , advances committed_sequence ,
+applies record N to its in-memory BTreeMap , and transmits 201 Created to the client.
+6. Asynchronous Commit Broadcast: The leaderʼs next heartbeat or subsequent Append carries the updated
+committed_sequence , instructing followers to apply record N to their local BTreeMap instances off the clientʼs
+critical path.
+HOP DEVICE / NETWORK SEGMENT
+TYPICAL
+P50
+TAIL
+P99 PRIMARY SOURCE OF TAIL LATENCY
+1 Client -> Leader HTTP/gRPC Ingress 0.35 ms 1.20
+ms
+Connection pool exhaustion, TLS record framing
+2 Leader Local WAL write + fdatasync 1.40 ms 5.80
+ms
+Leader NVMe write-amplification or GC stall
+3 Leader (AZ-1) -> Followers (AZ-2, AZ-3)
+gRPC Send
+0.60 ms 1.80
+ms
+Cross-AZ optical fiber jitter, TCP congestion
+window backoff
+4 Fastest Follower fdatasync + AppendReply
+Return
+2.00 ms 6.40
+ms
+Correlated SSD latency across two AZs
+simultaneously
+5 Leader majority_sequence + BTreeMap
+Apply + Reply
+0.25 ms 0.80
+ms
+Replica mutex contention during bursty read
+traffic
+Total Three-Way Quorum Durable PUT 4.60 ms 16.00
+ms
+Serial leader fsync + cross-AZ RTT + follower
+fsync
+Note that in kvnode , the leader performs its local fsync before shipping Append RPCs; production Raft implementations
+pipeline these steps by dispatching AppendEntries to followers in parallel with the leaderʼs local fdatasync(2) ,
+overlapping both disk barriers and shaving 1.4 ms to 5.0 ms off end-to-end write latency.
+3.13 Production Replication Case Studies
+Real-world distributed databases adapt quorum log replication to balance write latency, bandwidth consumption, and
+read scalability:
+Ok(())
+}
+
+Distributed Systems from the Ground Up Chapter 3. Leader-Follower Quorum Replication (LLD)
+FurtherReading
+Apache Kafka (ISR and KRaft Replication): Each partition maintains an In-Sync Replica (ISR) set tracked by the
+leader. Producers configured with acks=all block until every replica currently in the ISR appends the batch to its local
+log segment, advancing the partitionʼs High Watermark (equivalent to committed_sequence ). To guard against log
+divergence after rapid leader changes, Kafka tags every message batch with a monotonic Leader Epoch (analogous
+to Raft term ), allowing recovering followers to truncate uncommitted tails safely via OffsetsForLeaderEpoch RPCs.
+Amazon Aurora (Decoupled Quorum Storage): Aurora replaces traditional primary-to-replica physical page shipping
+with a distributed storage layer spanning six copies across three AZs. Compute instances ship only compact redo log
+records (rather than full 8 KiB or 16 KiB data pages) and commit as soon as 4 of 6 storage nodes acknowledge
+durability ( V_w = 4 , V_r = 3 , satisfying V_w + V_r > 6 ). This architecture tolerates an entire AZ outage plus one
+additional node failure without losing write availability and reduces inter-node network traffic by roughly an order of
+magnitude compared to MySQL replication.
+MySQL Semi-Synchronous Replication ( AFTER_SYNC ): Standard asynchronous MySQL replication risks losing
+committed transactions if the primary crashes before binlog events leave the host. Semi-synchronous replication
+configured with rpl_semi_sync_master_wait_point = AFTER_SYNC waits for at least one replica to persist the binlog
+event to its relay log before committing inside InnoDB and acknowledging the client, preventing other sessions from
+observing uncommitted phantom reads during a primary crash.
+KEY IDEA
+Parallelizing leader fsync with follower replication cuts write latency nearly in half. Because the leaderʼs WAL
+write and each followerʼs WAL write execute on independent disks in separate Availability Zones, dispatching Append
+RPCs immediately after writing to the leaderʼs kernel page cache (while invoking the leaderʼs fdatasync(2)
+concurrently) turns two sequential 5 ms disk barriers into a single overlapped ~6 ms barrier without weakening
+quorum durability.
+EXPERIMENT
+Exhaustively verify quorum invariants under packet loss. Run cargo run --release -p replsim in code/ to
+exercise all 4,096 combinations of dropped Append requests and dropped AppendReply messages across three
+sequential writes. Verify that invariants 0 (log prefix agreement) and 1 (every acknowledged record persists on a
+majority) hold across every single schedule.

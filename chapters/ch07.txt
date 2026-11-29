@@ -1,0 +1,880 @@
+are durable ( sync_binlog = 1 , innodb_flush_log_at_trx_commit = 1 ), MySQL coordinates two-phase commit across
+three ordered leader-follower queues (Flush, Sync, and Commit), amortizing both fsync barriers across all
+concurrent transactions in a single group.
+KEY IDEA
+Zero-timer group commit achieves automatic latency-throughput adaptation. Blocking only for the first arrival
+and draining whatever queued during the previous fdatasync(2) adds zero delay under single-client load while
+scaling batch size naturally to ~C / 2 under C concurrent writers.
+EXPERIMENT
+Compare unbatched and batched throughput curves. Run kvbench against kvd and kvgroup at --clients 1 , 8 ,
+64 , and 256 . Verify that single-client throughput stays identical ( ~165 writes/s ), whereas 256 concurrent clients
+push kvgroup past 17,000 writes/s with mean batch size ~120 .
+COMMON PITFALL
+Evaluating conditional writes against stale pre-batch state. If two writes to the same key carrying If-Match: "1"
+land in the same batch and both check the committed BTreeMap independently, both appear valid and corrupt
+optimistic concurrency semantics. Evaluating preconditions sequentially against an intra-batch pending overlay
+preserves strict serializability within every batch.
+D. DeWitt et al., “Implementation Techniques for Main Memory Database Systems”
+, SIGMOD 1984 (introducing WAL
+group commit).
+J. Gray and A. Reuter, Transaction Processing: Concepts and Techniques, Morgan Kaufmann, 1992.
+Because NVMe fsync latency ( ~5.4 ms ) is dominated by fixed confirmation overhead rather than payload transfer
+size, writes arriving during an active barrier can share the next fsync .
+A zero-timer committer blocks for the first arrival, drains all queued writes ( <= 256 ), and flushes immediately,
+avoiding artificial latency penalties under light load while scaling batch size automatically under concurrency.
+Three-pass Store::commit evaluates If-Match and If-None-Match preconditions against an intra-batch pending
+overlay so batched writes remain strictly indistinguishable from sequential execution.
+Throughput climbed from 180 writes/s ( kvd ) to 4,993 writes/s at 64 clients ( 31.9 writes/batch) and 17,218
+writes/s at 256 clients ( 119.9 writes/batch), validating the hardware provisioning bounds of Chapter 1.
+
+Distributed Systems from the Ground Up Chapter 6. Group Commit and Throughput Engineering (LLD)
+Abrupt SIGKILL termination under 64 -client load preserved all 9,341 acknowledged writes plus 25 durable-yet-
+unacknowledged writes from the final in-flight batch, recovered cleanly by kvd .
+
+07
+Rate Limiter
+GCRA · QUOTA LEASING
+ADAPTIVE LOAD SHEDDING
+ALLOW t_now >= TAT - T
+SHED (429)
+GCRA APERTURE (TAT)
+LAMINAR CADENCE (Δt = τ)
+7.Rate Limiter: SystemDesign
+A distributed rate limiter enforces explicit per-caller traffic budgets at the ingress boundary of an API platform. Without
+per-identity admission control, the availability of every tenant couples directly to the worst-behaved caller on the
+network: a single client running an unthrottled retry loop fills shared request queues, inflates latency for all neighboring
+tenants, and triggers cascading client timeouts that amplify the overload. By rejecting excess requests at the edge before
+application workers or databases allocate resources, a rate limiter converts a shared outage into an isolated refusal
+addressed exclusively to the offending caller.
+Rate limiting operates alongside, rather than in place of, backend load shedding. Load shedding drops aggregate traffic
+reactively when a service approaches saturation regardless of caller identity, whereas a rate limiter enforces declared
+per-caller fairness, abuse, and cost budgets proactively even when backend capacity is idle.
+I N TH I S C H A P TE R , WE C OVE R
+7.1 Requirements and Capacity Envelope
+Actors and Use Cases
+We organize the rate limiter around three distinct actors (Figure 7-1).
+actors, use cases, verifiable functional requirements, sub-millisecond latency SLOs, and memory and CPU
+capacity bounds
+HTTP caller contracts ( 429 Too Many Requests , IETF RateLimit-* headers, jittered Retry-After ), internal
+Envoy-style gRPC checks, and policy control APIs
+separation of policy compilation (control plane) from sub-millisecond evaluation (data plane), including shadow-
+mode rollout
+formal and empirical comparison of rate-limiting algorithms via code/ratelimit and interactive traces,
+culminating in the O(1) Generic Cell Rate Algorithm (GCRA) and its atomic Redis Lua implementation
+distributed quota synchronization across single-region Redis Clusters, L1 local quota leasing for hot keys, and
+multi-region asynchronous convergence
+defense-in-depth failure policies (fail-open versus fail-closed tiers), composite key selection, and backend
+adaptive load shedding (AIMD and CoDel)
+operational SLIs, production architectures (Stripe, Cloudflare, Envoy, Kong), and verification
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+Figure 7-1. Actorsand Use Casesof the Distributed Rate Limiter.
+SystemBoundary: Distributed Rate Limiter
+Edge admission control · Dynamic policy push · Shadow telemetry
+Invoke Protected Endpoint
+200 OK + RateLimit-* or 429 Retry-After
+Author & Push Quota Policies
+PUT /v1/policies/{tenant}/{route}
+Configure Failure Mode
+Fail-Open (local) vs. Fail-Closed (503)
+Evaluate Rules in Shadow Mode
+Dry-run verdict logging without blocking
+Monitor Throttles & Hot Keys
+429 burn rates & Count-Min heavy hitters
+API Client
+External SDKs & callers
+Platform Operator
+Product & API admins
+Security & SRE Team
+Abuse & reliability ops
+External callers interact with the limiter exclusively through HTTP status
+codes and standardized RateLimit-* headers on protected API responses.
+Operators and SRE teams decouple policy updates and shadow-mode validation from live request evaluation.
+Figure 7-1 Actors, system boundary, and core use cases of the distributed rate limiter.
+ACTOR OPERATION CONCRETE SCENARIO
+API Client Invoke protected endpoint (GET
+/v1/orders)
+Request passes transparently with quota-status headers when within
+budget, or terminates at the gateway with 429 and Retry-After when
+throttled
+Platform
+Operator
+Author and update per-tenant, per-
+route rules (PUT /v1/policies/...)
+Increase an enterprise customerʼs sustained rate and burst allowance
+without restarting edge gateways
+Security and
+Reliability Team
+Evaluate candidate rules in shadow
+mode and monitor throttle telemetry
+Verify stricter authentication or scraping quotas against live
+production traffic prior to enforcement
+Functional Requirements
+NO. FUNCTIONAL REQUIREMENT
+0 The system enforces configurable sustained rates (R requests/s) and burst allowances (B requests) keyed by tenant or API
+key, user identifier, IP address, HTTP route, or weighted request cost (such as GraphQL query complexity or token count).
+1 A request within its applicable quota passes unchanged to upstream services, carrying standardized quota-status headers
+on the response.
+2 A request exceeding its quota is rejected at the edge with 429 Too Many Requests, a jittered Retry-After interval, and an
+RFC 9457 error payload.
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+NO. FUNCTIONAL REQUIREMENT
+3 Policy additions, updates, and emergency overrides propagate from the control plane to all edge gateways within 5
+seconds without process restarts.
+4 Every rule supports a non-blocking shadow mode (dry run) that evaluates live traffic and emits hypothetical throttle
+metrics without rejecting requests.
+5 Every route declares an explicit counter-store failure policy: either fail-open (availability-prioritized) or fail-closed
+(security- or cost-prioritized).
+Non-Functional Requirements and SLOs
+NO. PROPERTY TARGET SPECIFICATION ARCHITECTURAL CONSEQUENCE
+0 Added
+Latency
+p50 <= 0.3 ms, p99 <= 1.0 ms, p999 <=
+3.0 ms (intra-region)
+Eliminates disk-backed consensus and cross-region
+synchronous calls on the request path; mandates in-
+memory stores and L1 local quota leasing
+1 Availability 99.99% effective data-plane availability
+(<= 4.3 minutes/month)
+Active-active stateless gateways across three AZs; gateway
+circuit breakers engage local fallback buckets within 5 ms
+on counter-store faults
+2 Consistency Bounded eventual consistency (exact
+within a single region under synchronous
+Lua)
+Cross-region strong consistency adds 60-150 ms WAN
+RTT; accepting bounded overshoot (<= 2-5%) under
+concurrent bursts keeps protection cheaper than the API it
+guards
+3 Scale 10,000,000 registered clients (1,000,000
+active concurrently), 50,000 sustained
+RPS (250,000 peak burst RPS)
+Requires O(1) per-key state (8-64 bytes/key) and
+horizontally sharded counter clusters
+4 Hot-Key
+Resilience
+Absorb 100,000+ RPS targeting a single
+key without saturating a counter shard
+Requires L1 gateway token leasing and short-TTL local
+negative caching after 429 verdicts
+Choosing bounded eventual consistency reflects a deliberate risk asymmetry. Unlike a financial ledger, where an off-by-
+one anomaly loses real money, admitting 103 requests under a nominal 100 req/s ceiling during a brief network skew still
+shields upstream services from a 5,000 req/s flood while preserving sub-millisecond latency.
+Capacity and Resource Envelope
+Sizing memory and CPU upfront eliminates algorithms whose per-key storage grows linearly with traffic volume:
+RESOURCE
+DIMENSION DERIVATION PROVISIONED BOUND
+Active Working Set 1,000,000 concurrently active {tenant:route}
+keys with TTL eviction
+10^6 live keys
+GCRA Counter
+Memory
+10^6 keys * (40 B key + 8 B TAT int64 + ~40
+B Redis dict overhead)
+~88 MB total (8 B state payload/key)
+Token Bucket Memory 10^6 keys * (40 B key + 16 B tokens/ts +
+~64 B hash overhead)
+~120 MB total
+Sliding Window Log
+(Rejected)
+10^6 keys * 10,000 timestamps/hr * 8 B ~80 GB (unviable memory footprint)
+Rule Snapshot
+Memory
+100,000 compiled rules * 256 B ~25 MB (fits entirely in every gatewayʼs RAM)
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+RESOURCE
+DIMENSION DERIVATION PROVISIONED BOUND
+Counter Cluster CPU 250,000 peak RPS; one Redis core sustains
+~60,000-80,000 Lua EVALSHA ops/s
+6 Redis Cluster primaries plus 6 cross-AZ replicas
+(~360k-480k ops/s capacity)
+Internal Network
+Fabric
+250,000 peak ops/s * ~250 B request and reply ~62.5 MB/s (0.5 Gbps)
+Because 88 MB of active state fits comfortably in RAM, the counter tier is CPU- and hot-key-bound rather than memory-
+bound. Sharding across six primary nodes supplies CPU headroom and limits blast radius, while L1 local quota leasing
+absorbs single-key floods that exceed one Redis core.
+7.2API,Wire Protocol,and Data Contracts
+A rate limiting platform exposes an inline HTTP response contract to external API consumers, a binary gRPC evaluation
+contract between gateways and limiter services, and an administrative REST contract for policy management.
+External Caller Contract
+External callers never invoke the rate limiter directly; they observe its decisions through response status codes and
+standardized draft-IETF RateLimit headers. Before examining the transcripts below, note the contract of each header:
+Allowed response:
+Throttled response (terminated at the gateway before reaching backend servers):
+RateLimit-Limit : The maximum request allowance per window for the matched rule.
+RateLimit-Remaining : The estimated number of remaining request slots available immediately before throttling
+engages, allowing well-behaved SDKs to self-pace smoothly.
+RateLimit-Reset : The number of seconds until the callerʼs burst budget fully replenishes.
+Retry-After (on 429 ): The minimum wait duration in seconds before retrying. When thousands of callers exhaust a
+shared quota simultaneously, returning identical integer wait durations triggers a synchronized retry storm at the
+next second boundary. Gateways therefore inject small random jitter ( +0 to 250 ms on sub-second resets or
+randomized backoff spreads) and client SDKs apply full-jitter exponential backoff.
+HTTP/2 200 OK
+RateLimit-Limit: 100
+RateLimit-Remaining: 42
+RateLimit-Reset: 1
+HTTP/2 429 Too Many Requests
+Retry-After: 2
+RateLimit-Limit: 100
+RateLimit-Remaining: 0
+RateLimit-Reset: 2
+Content-Type: application/problem+json
+{
+"type": "/problems/rate-limit-exceeded",
+"title": "Too Many Requests",
+"status": 429,
+"detail": "Quota of 100 requests/s (burst 200) exceeded for route GET /v1/orders."
+}
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+Internal Evaluation RPC and Policy Management API
+Gateways query the stateless Rate Limiter Service over persistent HTTP/2 gRPC channels ( ShouldRateLimitRequest
+carrying typed descriptors such as tenant=acct_42 , route=GET:/v1/orders , and cost=1 , returning {decision,
+remaining, reset_ms, leased_tokens} ).
+Operators manage policies through an idempotent control-plane API backed by durable relational or etcd storage:
+Separating durable Policy configuration from ephemeral QuotaState counters is foundational. Policy records change
+rarely, must survive restarts, and are read millions of times per second from gateway RAM. QuotaState mutates on every
+request and carries an automatic expiration TTL ( ceil(burst / rate) + margin ): losing a counter shard resets active
+callers to a fresh burst without corrupting any persistent business state.
+7.3System Architecture:Control Plane vs.Data Plane
+We decouple rule authoring and compilation (control plane) from per-request quota enforcement (data plane) so that a
+control-plane database upgrade or outage never degrades hot-path latency or availability (Figure 7-2).
+PUT /v1/policies/acct_42/routes/orders HTTP/2
+Host: ratelimit-control.internal
+Content-Type: application/json
+{
+"rate_per_second": 100,
+"burst_capacity": 200,
+"cost_unit": "requests",
+"failure_mode": "fail_open",
+"enforcement_mode": "enforce"
+}
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+Figure 7-2. Control Plane and Data Plane Topology of a Distributed Rate Limiting Platform.
+Control Plane (Policy Compilation & Shadow Telemetry)
+Zero-downtime rule updates · Dry-run shadow evaluation · Heavy-hitter detection
+Policy API & Config DB
+Versioned quota rules
+Rule Compiler & xDS
+Sub-second rule push
+Shadow & Telemetry
+429 rates & hot keys
+Data Plane (Hot Path: < 1 ms p99 Overhead Across 3 Availability Zones)
+L1 local quota lease -> Stateless gRPC limiter -> Sharded Redis Cluster with atomic Lua GCRA
+Web / SDKs
+50k-250k RPS
+API Gateway (Envoy)
+AuthN + L1 lease cache
+Fast-reject 429 path
+Backend APIs
+Allowed traffic
+429 Reject
+Retry-After
+Rate Limiter (gRPC)
+Batch leasing & policy
+Circuit breaker guard
+Sharded Redis Cluster (3 AZs)
+Hash tag {tenant:route} · 1 slot
+Atomic Lua GCRA (8 B/key, TTL)
+1
+gRPC ShouldRateLimit 2
+EVALSHA
+3
+Allow
+4
+Quota exhausted -> 429 5
+xDS rule push Async telemetry
+Solid: Sync admission hot path (1->4, < 1 ms p99) Dashed: 429 reject (5), xDS rule push & shadow telemetry
+Separating rule compilation (control plane) from quota evaluation (data plane) keeps hot-path p99 under 1 ms.
+On Redis store timeout, the gateway circuit breaker enforces the route policy: fail-open with
+local fallback for general traffic, or fail-closed for authentication and billing endpoints.
+Figure 7-2 Control-plane versus data-plane topology of the distributed rate limiting platform.
+Component Responsibilities and Failure Domains
+COMPONENT PLANE STATE HELD FAILURE IMPACT AND MITIGATION
+Policy API and
+Config DB
+Control Authoritative versioned tenant and
+route rules
+Data plane continues enforcing its last compiled
+snapshot indefinitely; only policy edits pause
+Rule Compiler and
+xDS Push
+Control Immutable compiled rule trie/hash
+bundles
+Streams rule revisions to gateways over persistent
+gRPC /xDS connections with polling fallback
+Shadow and
+Telemetry Pipeline
+Control Sampled allow/deny counters and
+Count-Min Sketch heavy-hitter maps
+Decoupled via non-blocking ring buffers; never delays
+request handling
+API Gateway (Envoy) Data AuthN verifier, compiled rules, L1
+local quota leases, circuit breaker
+Stateless multi-AZ fleet; rejects 429 traffic at ingress
+before upstream connection allocation
+Rate Limiter Service
+(gRPC )
+Data Stateless evaluator, Redis Cluster slot
+map, request coalescing buffers
+Horizontally auto-scaled across three AZs; may also run
+embedded inside the gateway process
+Sharded Redis
+Cluster (3 AZs)
+Data Per-key GCRA TAT timestamps with
+TTL (8 B payload/key)
+Six primaries plus six cross-AZ replicas; gateway circuit
+breaker triggers route fallback within 5 ms on shard
+fault
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+Request Path Walkthrough
+1. Pre-Authentication Coarse Filter: Edge L4/L7 filters enforce generous per-IP/CIDR ceilings (via eBPF/XDP or
+gateway-local memory) to discard volumetric floods before JWT parsing or TLS handshake amplification
+consumes CPU.
+2. Identity and Key Derivation: The API Gateway authenticates the caller and constructs the canonical composite
+key (for example, {acct_42}:GET:/v1/orders ).
+3. L1 Local Quota Lease Check: If the route permits local leasing and the gateway holds unexpired prefetched tokens
+in L1 RAM, it decrements atomically in ~10 microseconds and forwards immediately, refilling asynchronously in the
+background.
+4. Centralized Atomic Evaluation: For strict single-region routes or on an L1 lease miss, the gateway issues
+ShouldRateLimit (gRPC) to the Rate Limiter Service, which executes a pre-loaded Redis Lua script ( EVALSHA )
+against the owning Redis Cluster shard.
+5. Enforcement and Response Headers: On ALLOW , the gateway forwards the request upstream and injects
+RateLimit-* headers into the reply. On DENY , the gateway returns 429 Too Many Requests immediately and
+optionally sets a short-TTL local negative cache entry if the caller is actively flooding.
+7.4Rate-Limiting Algorithms and GCRA Formulation
+The natural-language specification “5 requests per second” admits multiple incompatible implementations until two
+degrees of freedom are fixed: burst tolerance (whether all 5 requests may arrive in the same millisecond or must be
+spaced evenly every 200 ms ) and window alignment (calendar-aligned clock seconds versus every rolling 1,000 ms
+span).
+Empirical Comparison of Classical Algorithms
+The repositoryʼs code/ratelimit simulation subjects five classical algorithms to identical traffic at 5 requests/s ( 20
+simultaneous requests, 10 requests straddling the 1,000 ms clock boundary, and 30 requests arriving at 10 req/s over
+3 seconds):
+$ cargo run --release -p ratelimit
+the limit for every algorithm: 5 requests per second
+20 requests in the same instant: 20 requests
+algorithm forwarded most in any second first 5 forwarded at (ms)
+fixed window 5 5 0 0 0 0 0
+sliding window log 5 5 0 0 0 0 0
+sliding window counter 5 5 0 0 0 0 0
+token bucket 5 5 0 0 0 0 0
+leaky bucket 5 5 0 200 400 600 800
+5 requests before the 1 second mark and 5 after it: 10 requests
+algorithm forwarded most in any second first 5 forwarded at (ms)
+fixed window 10 10 900 920 940 960 980
+sliding window log 5 5 900 920 940 960 980
+sliding window counter 5 5 900 920 940 960 980
+token bucket 5 5 900 920 940 960 980
+leaky bucket 6 5 900 1100 1300 1500 1700
+10 requests per second for 3 seconds: 30 requests
+algorithm forwarded most in any second first 5 forwarded at (ms)
+fixed window 15 5 0 100 200 300 400
+sliding window log 15 5 0 100 200 300 400
+sliding window counter 13 5 0 100 200 300 400
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+ALGORITHM
+MEMORY PER
+KEY BOUNDARY DOUBLING BURST BEHAVIOR ENGINEERING VERDICT
+Fixed Window
+Counter
+8 B Admits up to 2x limit across
+clock edges (10 in 200 ms)
+Permits instant bursts Unsuitable for strict backend
+protection; acceptable only for
+coarse usage analytics
+Sliding
+Window Log
+O(limit) (80
+KB at 10k/hr)
+None (exact) Permits bursts up to limit Memory-prohibitive at high
+quotas
+Sliding
+Window
+Counter
+16 B (two
+counters)
+Bounded approximation
+(~0.003% empirical error per
+Cloudflare)
+Permits smooth bursts Strong choice for rolling-window
+HTTP quotas
+Token Bucket 16-64 B
+(tokens,
+last_ts)
+None Decouples burst B from
+sustained rate R
+Industry standard for API
+gateways
+Leaky Bucket
+(Queue)
+O(queue_dept
+h)
+None Strictly smooths egress to
+exact 1 / R pacing
+Ideal for shaping downstream
+queues; adds queueing delay
+GCRA
+(Chosen)
+8 B (single
+TAT int64)
+None Mathematically isomorphic
+to Token Bucket with half
+the state
+Optimal production choice
+(Stripe, Envoy, redis-cell)
+Interactive Step-by-Step Algorithm Walkthroughs
+Advancing through the interactive traces below illustrates how four algorithms respond to the same 11 requests arriving
+between 600 ms and 1,250 ms across the 1,000 ms clock boundary under a 5 req/s quota:
+token bucket 19 9 0 100 200 300 400
+leaky bucket 20 5 0 200 400 600 800
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+Fixed window counter
+The limit is 5 requests per second. Step 1 of 13.
+0.5 s 1.0 s 1.5 s
+REQUESTS OF 1 CLIENT
+WINDOW 0: 0.0 S TO 1.0 S
+0 of 5
+WINDOW 1: 1.0 S TO 2.0 S
+0 of 5
+The limiter keeps 1 number for the client: how many
+requests it has forwarded in the current window. Windows
+are the seconds of the clock, and each starts with a
+count of 0.
+Interactive Trace 7.A Fixed window counter: resets at t = 1,000 ms , admitting 10 requests in 650 ms (boundary doubling). Use
+Next and Back to step through.
+Sliding window counter
+The limit is 5 requests per second. Step 1 of 13.
+0.5 s 1.0 s 1.5 s
+REQUESTS OF 1 CLIENT
+PREVIOUS WINDOW CURRENT WINDOW
+estimate = previous x overlap + current
+The limiter keeps 2 counts: the window before, and the
+current window. From them it estimates how many requests
+the last second contained.
+Interactive Trace 7.B Sliding window counter: weights the preceding window by remaining overlap fraction, eliminating boundary
+doubling in O(1) space.
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+Token bucket
+The limit is 5 requests per second. Step 1 of 13.
+0.5 s 1.0 s 1.5 s
+REQUESTS OF 1 CLIENT
+BUCKET: UP TO 5 TOKENS, 1 NEW TOKEN EVERY 200 MS
+5.00 tokens
+The limiter keeps a bucket of tokens for the client. The
+client has been quiet, so the bucket is full: 5 tokens.
+Every request must take 1 token, and 1 new token arrives
+every 200 ms.
+Interactive Trace 7.C Token bucket: accommodates an initial burst of 5 tokens, then admits 1 request per 200 ms refill interval.
+Leaky bucket
+The limit is 5 requests per second. Step 1 of 13.
+0.5 s 1.0 s 1.5 s 2.0 s
+REQUESTS ARRIVE
+0.5 s 1.0 s 1.5 s 2.0 s
+REQUESTS LEAVE FOR THE API, 1 EVERY 200 MS
+QUEUE: UP TO 5 REQUESTS WAIT FOR THEIR TURN
+0 waiting
+The limiter keeps a queue with 5 places. Requests leave
+the queue for the API at a ﬁxed pace: 1 every 200 ms. A
+request that ﬁnds the queue full is refused.
+Interactive Trace 7.D Leaky bucket: queues arriving bursts and drains requests to upstream servers at a uniform 200 ms cadence.
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+Formal Derivation: Generic Cell Rate Algorithm (GCRA)
+Standardized originally for Asynchronous Transfer Mode (ATM) networks, the Generic Cell Rate Algorithm (GCRA ) is
+mathematically isomorphic to a continuous-refill token bucket while collapsing its two mutable variables ( tokens and
+last_refill_timestamp ) into a single 64-bit integer timestamp termed the Theoretical Arrival Time ( TAT ) (Figure 7-3).
+Given sustained rate R (requests/s) and burst capacity B (requests), we define the emission interval tau = 1 / R (the
+time required to earn one request slot) and the burst tolerance T = B * tau (when deducting cost prior to admission,
+or (B - 1) * tau when checking prior to incrementing). Intuitively, TAT records the instant at which the callerʼs bucket
+will next be completely full. When a request of weight cost arrives at time t_now :
+1. Initialization: If no TAT exists (the caller has been idle longer than T ), we initialize TAT = t_now .
+2. Candidate Advance: We compute new_tat = max(t_now, TAT) + cost * tau and the earliest admissible arrival
+time allow_at = new_tat - T .
+3. Admission Decision: We permit the request if and only if t_now >= allow_at . Upon admission, we persist
+new_tat with expiration TTL new_tat - t_now . Upon refusal, we leave TAT unchanged and return exact wait time
+retry_after = allow_at - t_now .
+Figure 7-3. Generic Cell Rate Algorithm (GCRA):
+Single-Timestamp State Machine and Memory Footprint.
+GCRA Equivalence to Token Bucket (O(1) State = One 8-Byte Integer TAT)
+Rate R = 5 req/s -> emission interval tau = 200 ms | Burst B = 3 -> tolerance T = (B - 1) * tau = 400 ms
+Allow: t_now >= TAT - T | Update: TAT' = max(t_now, TAT) + tau | Wait: (TAT - T) - t_now
+Req 1 (t = 0 ms)
+TAT=0 · allow=-400
+ALLOW -> TAT=200
+1
+Req 2 (t = 50 ms)
+TAT=200 · allow=-200
+ALLOW -> TAT=400
+2
+Req 3 (t = 100 ms)
+TAT=400 · allow=0
+ALLOW -> TAT=600
+3
+Req 4 (t = 150 ms)
+TAT=600 · allow=200
+REJECT (wait 50ms)
+Active Memory Footprint Comparison (1,000,000 Active Keys)
+Comparing per-key Redis payload, boundary behavior, and concurrency complexity
+GCRA (Chosen)
+8 B/key -> 8 MB
+Exact burst; 1 atomic key
+Token Bucket
+16-64 B -> 64 MB
+2 fields; Lua atomic
+Sliding Counter
+16 B/key -> 16 MB
+Approx (~0.003% err)
+Sliding Log
+80 KB -> 80 GB
+Unbounded memory
+GCRA collapses token-bucket state (tokens and last refill timestamp) into a single 64-bit integer timestamp TAT.
+Storing one 8-byte integer per key executes inside a single Redis Lua script with
+lower memory overhead than multi-field hashes and zero clock-boundary doubling.
+Figure 7-3 GCRA state evolution using a single 8-byte TAT integer and active memory comparison across 1,000,000 keys.
+ATOMIC REDIS LUA CONTRACT AND IMPLEMENTATION
+Executing GET , computing new_tat inside a stateless gateway, and writing back via SET introduces a distributed Read-
+Modify-Write (RMW) race: two concurrent gateways reading an identical TAT both admit requests and overwrite one
+anotherʼs updates, doubling effective burst allowance under concurrency.
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+Embedding GCRA inside a pre-cached Redis Lua script ( EVALSHA ) eliminates the RMW race because Redis executes Lua
+scripts atomically on its single-threaded event loop in one network round trip. Before examining the script below, note its
+input and output contract:
+Self-cleaning TTLs via PSETEX ensure that idle keys disappear automatically once their burst capacity has replenished
+( new_tat - now_us ), bounding Redis memory strictly to currently active callers.
+7.5Distributed Synchronization,Hot Keys,and Multi-Region Scaling
+Synchronous Redis Lua evaluation satisfies 50,000-250,000 RPS within a single geographic region, but two operational
+regimes exceed its bounds: extreme hot keys (a single tenant driving 100,000+ RPS onto one Redis primary core) and
+multi-region active-active deployments (where synchronous cross-WAN RTT of 60-150 ms breaks the 1 ms latency
+SLO by two orders of magnitude). We select among three synchronization topologies by route tier (Figure 7-4).
+KEYS[1] : Composite key wrapped in a Redis Cluster hash tag ( {tenant_id:route_id} ) so multi-key policies hash to
+the exact same slot ( CRC16(tag) mod 16384 ).
+ARGV[1..3] : emission_interval_us ( tau in microseconds), burst_tolerance_us ( T in microseconds), and integer
+request cost (default 1 ).
+Time Source: Calling redis.call("TIME") reads the Redis serverʼs clock directly, preventing NTP skew across
+gateway hosts from corrupting quotas.
+Return Tuple: {allowed (0|1), remaining_tokens, retry_after_us} .
+local now_parts = redis.call("TIME")
+local now_us = tonumber(now_parts[1]) * 1000000 + tonumber(now_parts[2])
+local tau = tonumber(ARGV[1])
+local tol = tonumber(ARGV[2])
+local cost = tonumber(ARGV[3])
+local incr = cost * tau
+local tat = tonumber(redis.call("GET", KEYS[1])) or now_us
+local new_tat = math.max(tat, now_us) + incr
+local allow_at = new_tat - tol
+if now_us < allow_at then
+local retry_after_us = allow_at - now_us
+return { 0, 0, retry_after_us }
+end
+local ttl_ms = math.max(1000, math.ceil((new_tat - now_us) / 1000))
+redis.call("PSETEX", KEYS[1], ttl_ms, new_tat)
+local remaining = math.floor((now_us - (new_tat - tol)) / tau)
+return { 1, remaining, 0 }
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+Figure 7-4. Distributed Quota Synchronization
+Patterns: Latency, Accuracy, and Hot-Key Scaling.
+1. Sync Atomic Lua
+Single-region exactness
+Every Request
+1 gRPC + 1 Redis Lua
+Redis Cluster Shard
+Single-thread GCRA
+Server TIME (no skew)
+1
+Engineering Profile
+p99: 0.5-1.5 ms
+Overshoot: 0 (exact)
+Hot key: ~80k ops/s
+Use: Auth & billing
+2. Local Quota Lease
+High-QPS & hot-key relief
+Gateway L1 Lease
+Prefetch k=50 tokens
+Async Batch Refill
+1 Redis call per k reqs
+10-50x less Redis load
+2
+Engineering Profile
+p99: ~10 us (L1 RAM)
+Overshoot: <= N * k
+Hot key: Millions/s
+Use: Public APIs & CDN
+3. Multi-Region Sync
+Global active-active edge
+Regional Redis
+US / EU / AP local
+Delta-CRDT Gossip
+Async sync (200 ms)
+Dynamic quota split
+3
+Engineering Profile
+p99: Local region RTT
+Overshoot: R * lag
+Zero cross-WAN stall
+Use: Global edge PoPs
+Cross-region synchronous Redis calls violate a 1 ms p99 SLO
+by two orders of magnitude due to 60-150 ms WAN RTT.
+Production platforms combine Pattern 1 (strict auth/billing keys), Pattern 2
+(high-QPS public APIs), and Pattern 3 (multi-region active-active edge deployments).
+Figure 7-4 Trade-offs across synchronous Redis Lua, L1 local quota leasing, and multi-region asynchronous synchronization.
+Local Quota Leasing (Batch Token Prefetching)
+Under local quota leasing, each gateway amortizes network round trips by reserving a small batch of k tokens (for
+example, k = 50 or 1% of the tenantʼs per-second quota, capped at a 100 ms lease TTL) in one Redis Lua invocation
+( cost = k ). Subsequent requests decrement a lock-free atomic counter ( AtomicI64 ) in gateway RAM in ~10
+microseconds , triggering an asynchronous background refill when remaining local tokens fall below 20% .
+This pattern reduces Redis QPS by 10x-50x and lifts single-key ceilings into millions of RPS. Its cost is an explicit,
+mathematically bounded overshoot: if N gateways simultaneously hold unexpired leases of size k , instantaneous
+overshoot cannot exceed N * k . Gateways therefore adapt k dynamically from observed per-key QPS ( k = 1 for low-
+rate security endpoints, scaling upward only for hot public-API keys).
+Multi-Region Global Quotas
+Active-active deployments across US-East, EU-West, and AP-Southeast execute all hot-path checks against regional
+Redis Clusters ( < 1 ms RTT) and reconcile global usage off the request path through two mechanisms:
+1. Asynchronous Delta-CRDT / Gossip Sync: Each region broadcasts compact per-key usage deltas ( PN-Counter
+or window increments) to peer regions every 100-500 ms . Worst-case global overshoot during a simultaneous
+multi-region spike is bounded linearly by R_burst * sync_interval .
+2. Dynamic Regional Quota Allocation: A control-plane loop monitors each regionʼs traffic proportion every few
+seconds and assigns proportional local sub-budgets (for example, US: 60% , EU: 30% , AP: 10% ), rapidly shifting
+unused quota when traffic moves across continents.
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+7.6Defense-in-Depth:Failure Policies,Keying,and Load Shedding
+Rate limiting is one layer in a broader traffic-control hierarchy (Figure 7-5). Applying one blanket fallback rule to every
+endpoint, or expecting per-caller quotas to prevent aggregate overload, leads directly to avoidable outages.
+Figure 7-5. Defense-in-Depth: Tiered Failure Policies and Adaptive Load Shedding.
+1. Edge L4 / IP
+Coarse DDoS filter
+eBPF / XDP drop
+2. Policy-Tiered Rate Limiter
+Fallback when Redis is unreachable
+General APIs (Fail-Open)
+Catalog, Search, Reads
+Fallback: local node bucket
+Auth & Billing (Fail-Closed)
+Login, OTP, Payments
+Return 503 + Retry-After
+3. Backend Shedding
+Protects under aggregate load
+AIMD Concurrency
+Little's Law: L = lam*W
+Back off on queue spike
+CoDel & Priority
+Shed batch traffic first
+Preserve p999 checkout
+1
+2
+3
+4
+Rate limiting enforces per-caller fairness (1-2); adaptive load shedding (3-4)
+protects service stability when aggregate valid traffic exceeds capacity.
+Both layers are required in production: 10,000 well-behaved clients staying inside their
+individual quotas can still saturate a downstream database during a traffic spike.
+Figure 7-5 Defense-in-depth layering across edge IP filtering, tiered fail-open/fail-closed policies, and backend adaptive load
+shedding.
+Tiered Failure Policies (Fail-Open vs. Fail-Closed)
+When a Redis shard becomes unreachable, the gateway circuit breaker opens within 5 ms and executes the routeʼs
+declared failure contract:
+Composite Key Selection
+Key design governs both fairness and abuse resistance. Keying exclusively by IP address fails in both directions:
+corporate proxies, universities, and carrier-grade NAT (CGNAT) aggregate thousands of legitimate users behind one IP
+address (causing widespread collateral refusals), whereas distributed botnets rotate across tens of thousands of
+Fail-Open with Local Fallback (General and Revenue APIs): Catalog, search, and read endpoints continue serving
+traffic guarded by an in-process per-gateway local token bucket configured to max(1, global_limit /
+active_gateway_count) . A counter-store fault never disrupts normal business traffic.
+Fail-Closed (Security and High-Cost Endpoints): Login, OTP verification, password reset, and high-cost compute or
+payment creation routes reject calls with 503 Service Unavailable and Retry-After if global enforcement is blind,
+preventing credential-stuffing attacks or unbounded third-party billing.
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+residential IPs. Production gateways reserve IP-keyed limits strictly for coarse pre-authentication DDoS defense,
+authenticate callers first, and key primary quotas on (tenant_id, route_group) weighted by explicit request cost ( cost =
+1 for a point lookup, cost = 25 for a bulk export).
+Rate Limiting vs. Adaptive Load Shedding
+Even if every tenant respects its individual quota, 10,000 legitimate tenants arriving concurrently during a global traffic
+spike can saturate a downstream database. Backend services therefore complement ingress rate limiting with adaptive
+concurrency limiting grounded in Littleʼs Law ( L = lambda * W , relating concurrency L , arrival rate lambda , and
+service time W ):
+7.7 Failure Modes, Observability, Production Systems, and Verification
+Failure and Recovery Matrix
+FAILURE MODE OPERATIONAL SYMPTOM AUTOMATED MITIGATION
+Redis Primary
+Node Crash
+Lua EVALSHA timeouts across one-
+sixth of keys
+Gateway circuit breaker opens after 3 consecutive 5 ms timeouts ->
+activates per-route local fallback or fail-closed; Redis Cluster
+promotes cross-AZ replica in 3-10 s
+Single Hot-Key
+Flood (100k+ RPS)
+One Redis shard core saturates at
+100% CPU, elevating p99 for co-
+located tenants
+Gateway activates L1 local quota leasing (k = 50) plus 500 ms local
+negative caching on rejected keys, shielding the shard
+Defective Policy
+Rollout (Quota =
+0)
+Sudden spike in 429 refusals for
+healthy tenants
+Shadow-mode dry-run validation catches regressions before
+enforcement; automated rollback triggers if global 429 rate jumps >
+5x baseline within 60 s
+Control-Plane DB
+Outage
+Administrative PUT /v1/policies/...
+calls fail
+Zero data-plane impact; gateways enforce immutable in-memory
+rule snapshots until the control plane recovers
+Gateway NTP
+Clock Step
+Would skew gateway-timestamped
+windows
+Eliminated structurally by sourcing timestamps inside Redis via
+redis.call("TIME")
+Observability: SLIs and Alerts
+Four operational signals govern day-two reliability: hot-path latency SLI ( p99 check duration alerted above 1.0 ms for
+5 minutes ), circuit-breaker activation alerts ( ratelimit_circuit_breaker_open_total > 0 , ensuring fail-open fallback
+never masks a prolonged counter outage), per-route throttle ratios paired with a Count-Min Sketch of top-throttled
+keys (distinguishing one runaway client from a misconfigured global rule), and shadow-mode delta dashboards verifying
+hypothetical 429 volume before promoting any policy from shadow to enforce .
+AIMD Concurrency Control: Services continuously track baseline minimum latency ( RTT_noload ) against current
+queueing latency, increasing their in-flight concurrency ceiling additively while latency stays flat and reducing it
+multiplicatively as soon as queue depth builds.
+CoDel and Priority Shedding: Controlled Delay (CoDel) monitors request sojourn time inside work queues and sheds
+queued work exceeding a latency threshold, prioritizing P0 interactive checkout calls over P3 batch exports and
+scrapers to bound p999 tail latency.
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+How Production Systems Implement Rate Limiting
+PRODUCTION
+SYSTEM CORE ALGORITHM COUNTER ARCHITECTURE ARCHITECTURAL DISTINCTION
+Stripe GCRA / Token Bucket
+plus Concurrency
+Limiter
+Sharded Redis Cluster with
+atomic Lua
+Layers four specialized limiters: Request Rate
+Limiter, Concurrent Request Limiter, Fleet Usage
+Load Shedder, and Worker Utilization Shedder
+Cloudflare Sliding Window
+Counter
+Per-PoP local RAM plus
+asynchronous global sync
+Sustains microsecond overhead across 300+ edge
+PoPs with ~0.003% empirical deviation from exact
+sliding logs
+Envoy
+(ratelimit)
+Token / Fixed Bucket
+(local + global)
+Local per-proxy filter plus
+external gRPC
+ShouldRateLimit -> Redis
+Clean hierarchical descriptor matching separating L1
+local protection from L2 global quotas
+Kong / Redis-
+Cell
+GCRA (CL.THROTTLE
+native Redis module)
+Native compiled Redis module
+executing GCRA in-memory
+Single atomic Redis command returning {denied,
+limit, remaining, retry_after, reset_after}
+without Lua interpreter overhead
+Verification in the Repository
+Run the algorithm comparison simulation. Execute cargo run --release -p ratelimit in code/ to reproduce the
+simultaneous-burst, boundary-straddling, and sustained-overload results across all five algorithms reported in
+Section 7.4.
+Engineering Glossary
+TERM DEFINITION
+GCRA (Generic Cell Rate
+Algorithm)
+O(1)-space token-bucket equivalent representing quota state as a single Theoretical Arrival Time (TAT)
+timestamp per key.
+Local Quota Leasing Prefetching a bounded batch of tokens from Redis into gateway L1 RAM to amortize network RTT and
+absorb hot-key traffic.
+Fail-Open / Fail-Closed Per-route failure contract selecting either local-bucket pass-through (availability priority) or 503
+rejection (security/cost priority) when the shared counter store is unreachable.
+Shadow Mode (Dry Run) Evaluating candidate policies against live production traffic and recording hypothetical 429 telemetry
+without blocking callers.
+Adaptive Load Shedding Backend concurrency control (AIMD and CoDel) grounded in Littleʼs Law that sheds excess work based
+on live queue latency rather than per-caller quotas.
+End-to-End Rate-Check Request Lifecycle and Latency Budget
+Keeping the global rate-limit check under p99 <= 1.0 ms requires minimizing network hops and executing quota math
+atomically inside in-memory storage. Tracing an API call POST /v1/payments through the gateway illustrates both the L1
+lease fast path and the L2 Redis synchronization path:
+1. Client to Edge / API Gateway (TLS Termination): The caller submits an authenticated HTTP/2 request. The
+gateway extracts (tenant_id, route_group) and looks up the immutable in-memory rule snapshot ( < 1 us ).
+2. L1 Local Quota Lease Check: If the gateway holds prefetched tokens in local RAM for a hot key, it decrements its
+atomic counter ( ~0.01 ms ) and forwards the request upstream immediately with zero network RTT.
+
+Distributed Systems from the Ground Up Chapter 7. Rate Limiter
+3. L2 Regional Redis Cluster EVALSHA (On Lease Miss or Exact Quota): On a lease miss or strict global quota, the
+gateway hashes the composite key to one Redis Cluster slot and sends a pipelined EVALSHA over a persistent
+intra-AZ TCP connection.
+4. Single-Threaded Redis Lua GCRA Execution: Redis reads its local clock ( redis.call("TIME") ), computes the
+updated Theoretical Arrival Time ( TAT ), sets the key TTL, and returns {allowed, remaining, retry_after} in
+~0.08 ms with zero disk fsync .
+5. Enforcement Decision: The gateway either proxies the call to the upstream service (attaching RateLimit-*
+headers) or short-circuits with 429 Too Many Requests and Retry-After , protecting backend capacity before
+application workers touch the request.
+HOP DEVICE / SUBSYSTEM
+TYPICAL
+P50
+TAIL
+P99 PRIMARY SOURCE OF TAIL LATENCY
+1 Gateway Policy Lookup + Key
+Extraction
+0.02 ms 0.08
+ms
+Regex route matching, JWT claim parsing
+2 L1 Local Lease Check (hot-key fast
+path)
+0.01 ms 0.03
+ms
+Atomic cache-line contention on extreme hot keys
+3 Gateway -> Regional Redis Cluster
+TCP RTT
+0.25 ms 0.65
+ms
+Intra-AZ switch microbursts, connection pool queueing
+4 Redis Single-Threaded Lua EVALSHA
+(GCRA )
+0.08 ms 0.22
+ms
+Co-located slow commands (KEYS, large Lua loops),
+AOF rewrite forks
+5 Header Injection + Upstream Forward
+/ 429
+0.04 ms 0.12
+ms
+Response serialization, circuit-breaker state transition
+Total L2 Synchronized Rate Check 0.40 ms 1.10
+ms
+Intra-AZ network jitter and Redis single-core
+queuing
+Deep-Dive ProductionRate-Limiting Case Studies
+Expanding on the summary table above, three production deployments highlight the operational trade-offs behind global
+rate limiting:
+Stripe (Four-Layer Defense): Stripe combines Redis-backed GCRA request rate limiters with a Concurrent Request
+Limiter (tracking in-flight requests per API key so slow endpoints cannot exhaust worker pools), a Fleet Usage Load
+Shedder (reserving capacity for critical payment traffic over lower-priority test-mode calls), and a Worker Utilization
+Shedder driven by live queue depth. Layering quota enforcement with adaptive load shedding keeps core payment
+endpoints above 99.99% availability during sudden merchant flash sales.
+Cloudflare (Edge Sliding-Window Counters): Operating across 300+ global edge Points of Presence (PoPs),
+Cloudflare avoids cross-region synchronous round trips by maintaining compact sliding-window counters in each
+PoPʼs local RAM and synchronizing aggregates asynchronously. Empirical measurements on production HTTP traffic
+showed that the weighted sliding-window approximation diverges from an exact sliding log by only ~0.003% while
+sustaining microsecond per-request overhead.
+Envoy Global Rate Limit ( envoyproxy/ratelimit ): Envoy splits rate limiting into an in-process Local Rate Limit token-
+bucket filter (absorbing volumetric floods with zero network hops) and an external gRPC ShouldRateLimit service

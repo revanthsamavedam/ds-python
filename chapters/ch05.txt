@@ -1,0 +1,921 @@
+immediately, causing an avoidable cluster-wide write pause even though the reconnecting nodeʼs log is stale and
+cannot win the election.
+
+Distributed Systems from the Ground Up Chapter 4. Raft Leader Election and Fencing (LLD)
+FurtherReading
+Summary
+D. Ongaro and J. Ousterhout, “In Search of an Understandable Consensus Algorithm”, USENIX ATC 2014.
+D. Ongaro, Consensus: Bridging Theory and Practice, doctoral dissertation, Stanford University, 2014.
+L. Lamport, “Paxos Made Simple”, ACM SIGACT News, 2001.
+T. Chandra, R. Griesemer, and J. Redstone, “Paxos Made Live: An Engineering Perspective”, PODC 2007.
+M. Fischer, N. Lynch, and M. Paterson, “Impossibility of Distributed Consensus with One Faulty Process”, Journal of the
+ACM, 1985.
+K. Kingsbury, Jepsen Distributed Systems Safety Analyses, jepsen.io.
+Every Raft replica boots as a follower; upon missing heartbeats for its staggered election timeout, it increments term ,
+persists its self-vote via atomic write-and-rename, and requests votes from peers.
+Persisting (term, voted_for) before replying enforces Election Safety (at most one leader per term), while comparing
+(last_term, last_sequence) enforces Leader Completeness.
+In-band empty-key term markers encode per-record terms inside the existing WAL format and commit inherited prior-
+term entries upon quorum replication.
+The Log Matching Property ( previous_sequence , previous_term ) lets leaders step back to the highest common prefix
+and followers safely truncate conflicting uncommitted tails.
+Restricting direct replica-count commits to entries of the leaderʼs current term closes Raft ʼs earlier-term overwrite
+hazard.
+Across 200 randomized simulation runs ( raftsim ), 480 elections occurred with zero split-term leaders, all 504
+acknowledged writes survived, and 18 divergent uncommitted tails were safely truncated.
+Live three-node failover testing ( probe ) recovered from an abrupt leader SIGKILL in 1.05 s with zero loss across
+1,443 acknowledged writes.
+
+Chapter 5: Consistent-Hash Request Router (LLD)
+05
+Request Router
+STATELESS ROUTING
+EPOCH CACHE · O(LOG V)
+H(key) -> shard_id -> leader
+R1
+R2
+R3
+SHARD 01 LEADER
+SHARD 02 LEADER
+SHARD 03 LEADER
+SHARD 04 LEADER
+With Chapter 4 complete, a three-node Raft shard survives leader crashes automatically and recovers writes in 1.05 s .
+Measured against the system architecture of Chapter 1, two architectural gaps remain. First, clients must currently
+discover the active shard leader themselves by probing replicas directly, as probe did while absorbing 51 421 and 503
+refusals during an election. Second, all keys reside inside a single Raft shard, whereas Chapter 1 scales storage and
+throughput horizontally by partitioning the keyspace across many independent shards.
+A single stateless component closes both gaps: the request router. Positioned between external clients and the storage
+shards, the router receives every client HTTP request at a single stable endpoint, maps the target key to its owning shard
+on the consistent-hash ring, looks up its cached hint for that shardʼs active leader, and forwards the request directly.
+Clients remain completely decoupled from cluster topology, shard count, and Raft leadership transitions.
+Although kvrouter is the smallest binary in Part I, it encodes one subtle retry-safety boundary that carries severe
+correctness consequences if misimplemented: deciding when to forward a failed request to another replica. A router that
+retries blindly after an ambiguous timeout risks executing a non-idempotent mutation twice or reporting a false
+precondition failure ( 412 ) on a conditional write that actually succeeded. Conversely, a router that refuses to retry safe
+rejections ( 421 or connection refused) leaks unnecessary errors to clients during failover. In this chapter, I implement
+kvrouter in Rust, formalize its safe-retry invariant, verify multi-shard key distribution across two three-node Raft shards,
+and repeat the live leader-kill experiment of Chapter 4 with the router shielding clients from failover errors.
+I N TH I S C H A P TE R , WE C OVE R
+5.1 Stateless Routing Topology
+A router stores zero durable client data and participates in zero consensus groups. Its entire runtime state consists of the
+immutable hash ring loaded at boot and a lightweight, per-shard atomic integer hinting at which member last answered as
+leader. Because that hint is purely a cache, any number of router instances can run active-active behind a load balancer,
+stateless router design and why holding zero authoritative data enables horizontal active-active scaling
+loading the static ring.json topology map ( 256 virtual nodes per shard) and resolving keys in O(log V) time
+leader-hint caching, 421 Misdirected Request redirection, and 503 no-leader backoff during elections
+the safe-retry invariant: distinguishing guaranteed zero-effect failures from ambiguous timeouts
+empirical key distribution across two independent three-node Raft shards ( 400 keys split 205 to 195 )
+shielding clients during live leader SIGKILL : reducing client-visible errors from 51 refusals to 0
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+and any router can crash or restart at any instant without data loss; a freshly booted router repopulates its leader hints
+from its first few redirected responses. Figure 5-1 illustrates the stateless routing tier, consistent-hash ring lookup, and
+direct leader forwarding across partitioned three-node Raft shards.
+Figure 5-1. Stateless Routing Tier, Partition Map, and Leader Redirection.
+Mobile / Web (L7 LB)
+PUT /v1/keys/u42
+Control Plane (Metadata & Epoch Authority)
+Authoritative hash ring · Monotonic cluster epoch (e = 14)
+Metadata Raft
+Epoch 14 · Ring map
+Epoch Watch Stream
+Pushes ring updates
+Stateless Routing Tier (In-Memory Ring Map + Leader Hint Cache)
+Any router instance computes the target shard and routes directly to its active Raft Leader
+Hash Key
+xxhash64(u42)
+Ring Lookup
+Token -> Shard 02
+Leader Hint
+Shard 02 -> Node B
+2 3
+Storage Tier: Partitioned 3-Node Raft Groups
+Direct leader RPC · Zero extra forwarding hops
+Shard 01 (Tokens 0x0000..0x7FFF)
+Node A (Leader) Node B (F) Node C (F)
+Shard 02 (Tokens 0x8000..0xFFFF)
+Node A (F) Node B (Leader) Node C (F)
+HTTP PUT
+1
+Epoch e=14 watch
+gRPC PUT -> Node B 4
+5
+Solid: Sync routing path (1 PUT -> 2-3 Lookup -> 4 gRPC -> 5 Quorum) Dashed: Async control-plane epoch watch
+Stateless routers decouple client connections from storage placement by
+caching the consistent hash ring and per-shard leader hints in memory.
+The control plane propagates topology epochs asynchronously; routers remain available
+during control-plane outages and learn leader changes directly from storage responses.
+Figure 5-1 Stateless request routing from client ingress through consistent-hash ring lookup and leader-hint cache to partitioned
+Raft shards.
+5.2Topology Configuration and O(log V) Ring Lookup
+In Chapter 1, an authoritative control plane distributes versioned ring updates dynamically. To isolate data-plane routing
+mechanics in this chapter, kvrouter loads its shard map once at startup from ring.json , listing each three-node kvraft
+group in member-ID order:
+Listing 5.1 declares the axum , reqwest , serde , and consistent-hash ring imports in kvrouter/src/main.rs .
+$ cat ring.json
+{
+"virtual_nodes": 256,
+"shards": [
+{ "name": "shard-a", "members": ["http://127.0.0.1:7011", "http://127.0.0.1:7012",
+"http://127.0.0.1:7013"] },
+{ "name": "shard-b", "members": ["http://127.0.0.1:7021", "http://127.0.0.1:7022",
+"http://127.0.0.1:7023"] }
+]
+}
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+kvrouter/src/main.rs
+kvrouter/src/main.rs
+Listing 5.1 Imports of kvrouter/src/main.rs .
+Listing 5.2 defines the JSON schema ( RingFile , ShardConfig ) and the runtime Shard struct holding the shard name,
+member base URLs, and an AtomicUsize leader hint. Notice the core architectural property of that hint: an outdated
+leader hint costs at most one extra intra-cluster HTTP hop and can never cause an incorrect result because followers
+enforce Raft term checks and refuse writes with 421 .
+Listing 5.2 Ring configuration schema and per-shard leader-hint state in kvrouter/src/main.rs .
+use std::collections::HashMap;
+use std::error::Error;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use clap::Parser;
+use kvd::api::{ApiError, valid_key};
+use ring::Ring;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::time::sleep;
+#[derive(Parser)]
+struct Options {
+#[arg(long, default_value = "127.0.0.1:7000")]
+listen: SocketAddr,
+/// A JSON file that lists the shards and the addresses of their members.
+#[arg(long)]
+ring: PathBuf,
+}
+/// The contents of the ring file.
+#[derive(Deserialize)]
+struct Config {
+virtual_nodes: u32,
+shards: Vec<ShardConfig>,
+}
+#[derive(Deserialize)]
+struct ShardConfig {
+name: String,
+/// The HTTP address of each member, in the order of their ids: member 1 first.
+members: Vec<String>,
+}
+/// A shard, as the router knows it.
+struct Shard {
+members: Vec<String>,
+/// The position in `members` of the member that led when the router last asked.
+leader: AtomicUsize,
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+kvrouter/src/main.rs
+Listing 5.3 constructs the consistent-hash ring ( 256 virtual nodes per shard) from ring.json and implements
+RouterState::shard_for(key) , which hashes the key via xxhash64 , locates the owning shard name in O(log V) binary
+search time, and returns a reference to that shardʼs descriptor.
+Listing 5.3 Building the consistent-hash ring and resolving key ownership in kvrouter/src/main.rs .
+5.3LeaderRedirectionand the Safe-RetryInvariant
+When forwarding a request, the router targets its cached leader index first. Under steady state, that single hop reaches
+the active leader and completes with minimal latency. When leadership has shifted, the contacted replicaʼs response tells
+the router whether retrying on another member is provably safe (Figure 5-2).
+}
+struct Routes {
+ring: Ring,
+shards: HashMap<String, Shard>,
+client: reqwest::Client,
+}
+impl Routes {
+/// Builds the ring from the file: every shard receives its tokens.
+fn load(config: Config) -> Routes {
+let mut ring = Ring::new(config.virtual_nodes);
+let mut shards = HashMap::new();
+for shard in config.shards {
+ring.add(&shard.name);
+shards.insert(
+shard.name,
+Shard {
+members: shard.members,
+leader: AtomicUsize::new(0),
+},
+);
+}
+Routes {
+ring,
+shards,
+client: reqwest::Client::new(),
+}
+}
+/// The shard that owns a key.
+fn shard_of(&self, key: &str) -> Option<&Shard> {
+self.shards
+.get(self.ring.owner(key)?)
+}
+}
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+kvrouter/src/main.rs
+Figure 5-2. Stale Route Detection and NOT_LEADER Retry Protocol.
+Client
+Idempotent PUT
+Stateless Router
+Cache: N1 (T4)
+Node 1 (Old)
+Follower (T5)
+Node 2 (Leader)
+Active (T5)
+PUT /keys/u42
+1
+Write(u42, term=4)
+2
+NOT_LEADER(N2, T5)
+3
+Update Leader Cache
+Shard 02 -> N2 (T5)
+4
+Transparent Retry: Write(u42, term=5)
+5
+Quorum Commit OK (idx=88)
+6
+HTTP 200 OK
+7
+When a router forwards a write (1-2) to a demoted leader, the node rejects the
+request with NOT_LEADER and includes the current Raft term and leader hint (3).
+The router updates its local leader table (4) and retries transparently on the new leader
+(5-6) within the same client request budget (7), hiding leadership failovers from callers.
+Figure 5-2 Stale route detection, leader-hint cache update, and transparent retry on the active Raft leader.
+Every backend outcome is governed by a single invariant: the router forwards the request to another member if and
+only if the prior attempt provably modified zero state.
+BACKEND OUTCOME STATE MUTATION GUARANTEE ROUTER ACTION
+200, 201, 204, 304, 400, 404, 412 Definitive leader response Return response verbatim to the client.
+421 Misdirected Request (the
+leader is member N)
+Follower touched zero WAL bytes Update cached leader hint to member N (or next
+peer) and retry immediately.
+503 with /problems/no-leader Shard is mid-election; zero WAL bytes
+touched
+Advance to next member; pause 150 ms after
+cycling all members so elections are not flooded.
+TCP connection refused Target process is down; zero bytes
+accepted
+Advance cached hint to next member and retry
+immediately.
+Other 503 (e.g., quorum commit
+timeout) or read/write timeout
+Indeterminate: leader may have
+persisted and committed the record
+Return 503 to the client immediately; never guess
+or duplicate the request on the clientʼs behalf.
+This distinction resolves the lost-response ambiguity we analyzed in Chapters 1 through 3. Only the caller holds semantic
+context on whether repeating an indeterminate write is safe (for instance, via idempotent PUT or conditional If-Match ).
+Listing 5.4 models the three mutually exclusive forwarding outcomes in Attempt : Answer (definitive response ready for
+the client), TryOther(Option<usize>) (guaranteed zero-effect refusal carrying an optional leader index hint), and
+Uncertain (ambiguous timeout or post-append error that must propagate as 503 ).
+Listing 5.4 Three-way forwarding classification enum in kvrouter/src/main.rs .
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+kvrouter/src/main.rs
+Listing 5.5 implements ask , dispatching the HTTP method, key path, conditional headers ( If-Match , If-None-Match ),
+and body to one shard member, inspecting RFC 9457 error bodies on 421 and 503 responses, and classifying transport
+failures into TryOther (connection refused) versus Uncertain (timeout or mid-stream reset).
+Listing 5.5 Single-member HTTP forwarding and outcome classification in kvrouter/src/main.rs .
+/// What a member said about a request it did not serve.
+#[derive(Deserialize)]
+struct Problem {
+#[serde(rename = "type")]
+kind: String,
+#[serde(default)]
+detail: String,
+}
+impl Problem {
+/// The position of the leader in the shard's list of members, when the
+/// member named it, as in "the leader is member 3".
+fn named_leader(&self) -> Option<usize> {
+let id: usize = self
+.detail
+.rsplit(' ')
+.next()?
+.parse()
+.ok()?;
+id.checked_sub(1)
+}
+}
+/// The result of asking one member.
+enum Attempt {
+/// The member served the request. This is its response.
+Served(Response),
+/// The member changed nothing. It may have named the leader.
+Refused(Option<usize>),
+/// The request may or may not have taken effect.
+Unknown(String),
+}
+const NO_LEADER: &str = "/problems/no-leader";
+impl Routes {
+/// Sends the request to one member and classifies what comes back.
+async fn ask(
+&self,
+member: &str,
+method: Method,
+key: &str,
+headers: &HeaderMap,
+body: Bytes,
+) -> Attempt {
+let conditions = [IF_MATCH, IF_NONE_MATCH]
+.into_iter()
+.filter_map(|name| {
+headers
+.get(&name)
+.map(|value| (name, value))
+});
+let request = self
+.client
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+kvrouter/src/main.rs
+Listing 5.6 implements forward , looping over ask until receiving a definitive Answer , an Uncertain error, or exhausting
+the overall forwarding deadline. Upon TryOther(hint) , forward updates the shardʼs AtomicUsize hint immediately so
+concurrent requests converge on the new leader without redundant hops; after one full pass across all members fails
+during an election, it backs off 150 ms between rounds.
+Listing 5.6 Leader-discovery retry loop with election backoff in kvrouter/src/main.rs .
+.request(method, format!("{member}/v1/keys/{key}"))
+.body(body);
+let request = conditions.fold(request, |request, (name, value)| {
+request.header(name, value)
+});
+let response = match request.send().await {
+Ok(response) => response,
+Err(error) if error.is_connect() => return Attempt::Refused(None),
+Err(error) => return Attempt::Unknown(error.to_string()),
+};
+let status = response.status();
+let redirected = status == StatusCode::MISDIRECTED_REQUEST;
+if !redirected && status != StatusCode::SERVICE_UNAVAILABLE {
+return Attempt::Served(relay(response).await);
+}
+match response.json::<Problem>().await {
+Ok(problem) if redirected || problem.kind == NO_LEADER => {
+Attempt::Refused(problem.named_leader())
+}
+Ok(problem) => Attempt::Unknown(problem.detail),
+Err(error) => Attempt::Unknown(error.to_string()),
+}
+}
+}
+/// Passes a member's response on to the client: status, version and body.
+async fn relay(response: reqwest::Response) -> Response {
+let status = response.status();
+let headers: HeaderMap = [ETAG, CONTENT_TYPE]
+.into_iter()
+.filter_map(|name| {
+response
+.headers()
+.get(&name)
+.map(|value| (name, value.clone()))
+})
+.collect();
+match response.bytes().await {
+Ok(body) => (status, headers, body).into_response(),
+Err(error) => ApiError::Unavailable(error.to_string()).into_response(),
+}
+}
+/// How many times the router asks a member before it gives up.
+const ATTEMPTS: usize = 12;
+/// How long the router waits before it asks again, once every member of a
+/// shard has refused.
+const PAUSE: Duration = Duration::from_millis(150);
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+kvrouter/src/main.rs
+Listing 5.7 wires the external PUT , DELETE , GET , and /healthz HTTP handlers and boots the axum server.
+Listing 5.7 HTTP handlers and router bootstrap in kvrouter/src/main.rs .
+impl Routes {
+/// Sends a request to the leader of the key's shard. A member that
+/// refuses has changed nothing, so the router asks another.
+async fn forward(
+&self,
+method: Method,
+key: &str,
+headers: &HeaderMap,
+body: Bytes,
+) -> Result<Response, ApiError> {
+valid_key(key)?;
+let shard = self
+.shard_of(key)
+.ok_or(ApiError::NoLeader)?;
+for attempt in 1..=ATTEMPTS {
+let tried = shard.leader.load(Ordering::Relaxed);
+let member = &shard.members[tried];
+let named = match self
+.ask(member, method.clone(), key, headers, body.clone())
+.await
+{
+Attempt::Served(response) => return Ok(response),
+Attempt::Unknown(detail) => return Err(ApiError::Unavailable(detail)),
+Attempt::Refused(named) => named,
+};
+let next = named
+.filter(|&position| position < shard.members.len())
+.unwrap_or((tried + 1) % shard.members.len());
+shard
+.leader
+.store(next, Ordering::Relaxed);
+// Every member has refused once: the shard is electing a leader.
+if attempt >= shard.members.len() {
+sleep(PAUSE).await;
+}
+}
+Err(ApiError::NoLeader)
+}
+}
+async fn key(
+State(routes): State<Arc<Routes>>,
+method: Method,
+Path(key): Path<String>,
+headers: HeaderMap,
+body: Bytes,
+) -> Result<Response, ApiError> {
+routes
+.forward(method, &key, &headers, body)
+.await
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+5.4Multi-Shard and Failover Experiments
+Experiment1: TwoThree-Node ShardsBehind One Router
+We launch six kvraft processes forming two independent three-node shards ( shard-a on ports 7011 to 7013 , shard-b
+on ports 7021 to 7023 ), start kvrouter on port 7000 , and write 400 keys through the single router endpoint:
+}
+#[derive(Serialize)]
+struct ShardHealth<'a> {
+name: &'a str,
+/// The address the router currently sends this shard's requests to.
+leader: &'a str,
+}
+async fn health(State(routes): State<Arc<Routes>>) -> Json<serde_json::Value> {
+let mut shards: Vec<ShardHealth> = routes
+.shards
+.iter()
+.map(|(name, shard)| ShardHealth {
+name,
+leader: &shard.members[shard.leader.load(Ordering::Relaxed)],
+})
+.collect();
+shards.sort_by_key(|shard| shard.name);
+Json(serde_json::json!({ "status": "ok", "shards": shards }))
+}
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+let options = Options::parse();
+let config: Config = serde_json::from_str(&fs::read_to_string(&options.ring)?)?;
+let routes = Arc::new(Routes::load(config));
+println!("routing to {} shards", routes.shards.len());
+let app = Router::new()
+.route("/v1/keys/{key}", get(key).put(key).delete(key))
+.route("/healthz", get(health))
+.with_state(routes);
+let listener = TcpListener::bind(options.listen).await?;
+println!("listening on {}", listener.local_addr()?);
+axum::serve(listener, app).await?;
+Ok(())
+}
+$ ./target/release/kvrouter --listen 127.0.0.1:7000 --ring ring.json &
+routing to 2 shards
+listening on 127.0.0.1:7000
+$ ./target/release/kvctl load --server http://127.0.0.1:7000 --count 400 --acked acked.txt
+400 writes acknowledged
+$ for port in 7013 7023; do curl http://127.0.0.1:$port/healthz; echo; done
+{"id":3,"role":"leader","term":1,"leader":3,"last_sequence":206,"committed":206}
+{"id":3,"role":"leader","term":1,"leader":3,"last_sequence":196,"committed":196}
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+OBSERVED OUTPUT VERIFIED SHARDING PROPERTY
+last_sequence: 206 and 196 Consistent hashing with 256 virtual nodes partitioned 400 keys evenly (205 to 195, plus one
+term marker per shard).
+400 acknowledged, 400 found, 0
+missing
+Every read routed deterministically to the exact owning shard with zero client knowledge of
+topology.
+Experiment 2: Killing a Shard Leader Behind the Router
+We repeat the live probe failover benchmark of Chapter 4, pointing probe solely at http://127.0.0.1:7000 and killing
+shard-a ʼs leader four seconds into a 12-second run:
+OBSERVED OUTPUT COMPARISON AGAINST DIRECT CLIENT PROBING (CHAPTER 4)
+0 attempts refused Eliminated all 51 client-visible refusals observed without a router in Chapter 4.
+longest pause 1.08 s Raft election duration stays unchanged (~1.0 s), yet the router absorbs the election pause
+transparently as tail latency rather than client errors.
+leader of shard-a updated to
+7011
+Router discovered member 1 via 421 redirection and updated its atomic leader hint automatically.
+780 acknowledged, 780
+found, 0 missing
+Zero acknowledged writes lost across failover.
+From a fault-isolation standpoint, shard-b experienced zero interruption during shard-a ʼs election. Because probe
+issues writes sequentially, it waited behind one in-flight request to shard-a ; independent concurrent clients targeting
+shard-b would have observed uninterrupted sub-20 ms writes throughout the failover.
+5.5Residual Limitations
+NO. CURRENT LIMITATION ENGINEERING CONSEQUENCE
+ARCHITECTURAL MITIGATION
+(CHAPTER 1)
+0 Ring topology loads statically
+from ring.json at boot.
+Adding a shard requires restarting routers
+and does not migrate existing keys.
+Control-plane metadata Raft streaming
+monotonic ring epochs to routers.
+1 Storage nodes do not validate
+key-to-shard ownership or ring
+epoch.
+A router carrying an outdated ring.json
+could write a key to the wrong shard.
+Tag forwarded requests with
+ring_version and reject stale epochs at
+storage nodes.
+$ ./target/release/kvctl verify --server http://127.0.0.1:7000 --acked acked.txt
+400 acknowledged, 400 found, 0 missing
+$ ./target/release/probe --seconds 12 --acked acked.txt --server http://127.0.0.1:7000 &
+$ sleep 4; kill -9 <pid of member 3 of shard-a, its leader>
+780 writes acknowledged in 12 seconds, 0 attempts refused
+the longest pause between 2 acknowledged writes was 1.08 s, ending 5.2 s after the start
+$ curl http://127.0.0.1:7000/healthz
+{"shards":[{"leader":"http://127.0.0.1:7011","name":"shard-a"},
+{"leader":"http://127.0.0.1:7023","name":"shard-b"}],"status":"ok"}
+$ ./target/release/kvctl verify --server http://127.0.0.1:7000 --acked acked.txt
+780 acknowledged, 780 found, 0 missing
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+kvrouter/Cargo.toml
+kvrouter/src/main.rs
+NO. CURRENT LIMITATION ENGINEERING CONSEQUENCE
+ARCHITECTURAL MITIGATION
+(CHAPTER 1)
+2 Paginated prefix scans (GET
+/v1/keys?prefix=...) are not
+routed.
+Hash-partitioned prefix scans require
+scatter-gather across all shards with k-
+way merge.
+Scatter-gather coordinator or
+lexicographic range-partitioned shards.
+5.6Complete Source Listings
+Listings 5.8 and 5.9 present the complete package manifest and source code of kvrouter .
+Listing 5.8 presents the crate dependencies of kvrouter in kvrouter/Cargo.toml .
+Listing 5.8 Complete kvrouter/Cargo.toml .
+Listing 5.9 presents the complete stateless consistent-hash request router implementation in kvrouter/src/main.rs .
+Listing 5.9 Complete kvrouter/src/main.rs .
+[package]
+name = "kvrouter"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+kvd.workspace = true
+ring.workspace = true
+axum.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+//! Command kvrouter sends each request to the shard that owns its key, and
+//! within that shard to the member that leads. Clients talk to the router
+//! and need to know nothing about shards or leaders.
+//!
+//! Run it from code/ with:
+//!
+//! cargo run -p kvrouter -- --listen 127.0.0.1:7000 --ring ring.json
+use std::collections::HashMap;
+use std::error::Error;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+use axum::{Json, Router};
+use clap::Parser;
+use kvd::api::{ApiError, valid_key};
+use ring::Ring;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::time::sleep;
+#[derive(Parser)]
+struct Options {
+#[arg(long, default_value = "127.0.0.1:7000")]
+listen: SocketAddr,
+/// A JSON file that lists the shards and the addresses of their members.
+#[arg(long)]
+ring: PathBuf,
+}
+/// The contents of the ring file.
+#[derive(Deserialize)]
+struct Config {
+virtual_nodes: u32,
+shards: Vec<ShardConfig>,
+}
+#[derive(Deserialize)]
+struct ShardConfig {
+name: String,
+/// The HTTP address of each member, in the order of their ids: member 1 first.
+members: Vec<String>,
+}
+/// A shard, as the router knows it.
+struct Shard {
+members: Vec<String>,
+/// The position in `members` of the member that led when the router last asked.
+leader: AtomicUsize,
+}
+struct Routes {
+ring: Ring,
+shards: HashMap<String, Shard>,
+client: reqwest::Client,
+}
+impl Routes {
+/// Builds the ring from the file: every shard receives its tokens.
+fn load(config: Config) -> Routes {
+let mut ring = Ring::new(config.virtual_nodes);
+let mut shards = HashMap::new();
+for shard in config.shards {
+ring.add(&shard.name);
+shards.insert(
+shard.name,
+Shard {
+members: shard.members,
+leader: AtomicUsize::new(0),
+},
+);
+}
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+Routes {
+ring,
+shards,
+client: reqwest::Client::new(),
+}
+}
+/// The shard that owns a key.
+fn shard_of(&self, key: &str) -> Option<&Shard> {
+self.shards
+.get(self.ring.owner(key)?)
+}
+}
+/// What a member said about a request it did not serve.
+#[derive(Deserialize)]
+struct Problem {
+#[serde(rename = "type")]
+kind: String,
+#[serde(default)]
+detail: String,
+}
+impl Problem {
+/// The position of the leader in the shard's list of members, when the
+/// member named it, as in "the leader is member 3".
+fn named_leader(&self) -> Option<usize> {
+let id: usize = self
+.detail
+.rsplit(' ')
+.next()?
+.parse()
+.ok()?;
+id.checked_sub(1)
+}
+}
+/// The result of asking one member.
+enum Attempt {
+/// The member served the request. This is its response.
+Served(Response),
+/// The member changed nothing. It may have named the leader.
+Refused(Option<usize>),
+/// The request may or may not have taken effect.
+Unknown(String),
+}
+const NO_LEADER: &str = "/problems/no-leader";
+impl Routes {
+/// Sends the request to one member and classifies what comes back.
+async fn ask(
+&self,
+member: &str,
+method: Method,
+key: &str,
+headers: &HeaderMap,
+body: Bytes,
+) -> Attempt {
+let conditions = [IF_MATCH, IF_NONE_MATCH]
+.into_iter()
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+.filter_map(|name| {
+headers
+.get(&name)
+.map(|value| (name, value))
+});
+let request = self
+.client
+.request(method, format!("{member}/v1/keys/{key}"))
+.body(body);
+let request = conditions.fold(request, |request, (name, value)| {
+request.header(name, value)
+});
+let response = match request.send().await {
+Ok(response) => response,
+Err(error) if error.is_connect() => return Attempt::Refused(None),
+Err(error) => return Attempt::Unknown(error.to_string()),
+};
+let status = response.status();
+let redirected = status == StatusCode::MISDIRECTED_REQUEST;
+if !redirected && status != StatusCode::SERVICE_UNAVAILABLE {
+return Attempt::Served(relay(response).await);
+}
+match response.json::<Problem>().await {
+Ok(problem) if redirected || problem.kind == NO_LEADER => {
+Attempt::Refused(problem.named_leader())
+}
+Ok(problem) => Attempt::Unknown(problem.detail),
+Err(error) => Attempt::Unknown(error.to_string()),
+}
+}
+}
+/// Passes a member's response on to the client: status, version and body.
+async fn relay(response: reqwest::Response) -> Response {
+let status = response.status();
+let headers: HeaderMap = [ETAG, CONTENT_TYPE]
+.into_iter()
+.filter_map(|name| {
+response
+.headers()
+.get(&name)
+.map(|value| (name, value.clone()))
+})
+.collect();
+match response.bytes().await {
+Ok(body) => (status, headers, body).into_response(),
+Err(error) => ApiError::Unavailable(error.to_string()).into_response(),
+}
+}
+/// How many times the router asks a member before it gives up.
+const ATTEMPTS: usize = 12;
+/// How long the router waits before it asks again, once every member of a
+/// shard has refused.
+const PAUSE: Duration = Duration::from_millis(150);
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+impl Routes {
+/// Sends a request to the leader of the key's shard. A member that
+/// refuses has changed nothing, so the router asks another.
+async fn forward(
+&self,
+method: Method,
+key: &str,
+headers: &HeaderMap,
+body: Bytes,
+) -> Result<Response, ApiError> {
+valid_key(key)?;
+let shard = self
+.shard_of(key)
+.ok_or(ApiError::NoLeader)?;
+for attempt in 1..=ATTEMPTS {
+let tried = shard.leader.load(Ordering::Relaxed);
+let member = &shard.members[tried];
+let named = match self
+.ask(member, method.clone(), key, headers, body.clone())
+.await
+{
+Attempt::Served(response) => return Ok(response),
+Attempt::Unknown(detail) => return Err(ApiError::Unavailable(detail)),
+Attempt::Refused(named) => named,
+};
+let next = named
+.filter(|&position| position < shard.members.len())
+.unwrap_or((tried + 1) % shard.members.len());
+shard
+.leader
+.store(next, Ordering::Relaxed);
+// Every member has refused once: the shard is electing a leader.
+if attempt >= shard.members.len() {
+sleep(PAUSE).await;
+}
+}
+Err(ApiError::NoLeader)
+}
+}
+async fn key(
+State(routes): State<Arc<Routes>>,
+method: Method,
+Path(key): Path<String>,
+headers: HeaderMap,
+body: Bytes,
+) -> Result<Response, ApiError> {
+routes
+.forward(method, &key, &headers, body)
+.await
+}
+#[derive(Serialize)]
+struct ShardHealth<'a> {
+name: &'a str,
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+5.7End-to-End Routed Request Lifecycle and Hop Latency Budget
+Adding kvrouter inserts one stateless network hop in front of every shard while shielding clients from cluster topology
+and leader churn. A routed PUT /v1/keys/user:4210 traverses five stages:
+1. Client to L7 Load Balancer / Stateless Router: The client sends the request over a pooled HTTP/2 connection to
+any active-active kvrouter instance.
+2. Consistent-Hash Ring Lookup ( O(log V) ): The router hashes the key with FNV-1a or xxHash , binary-searches
+the sorted virtual-node table in RAM ( < 1 us ), and reads the shardʼs cached leader index atomically.
+3. Router to Shard Leader (Pooled HTTP/gRPC ): The router forwards the payload over a persistent connection pool
+to the cached leader. On a stale hint, the contacted follower replies 421 Misdirected Request with the active
+leader hint, and the router updates its atomic cache and retries safely.
+4. Shard Quorum Commit: The shard leader executes local WAL fdatasync(2) and cross-AZ quorum replication.
+5. Response Relay: The router streams 201 Created and ETag back to the client with zero extra disk I/O.
+/// The address the router currently sends this shard's requests to.
+leader: &'a str,
+}
+async fn health(State(routes): State<Arc<Routes>>) -> Json<serde_json::Value> {
+let mut shards: Vec<ShardHealth> = routes
+.shards
+.iter()
+.map(|(name, shard)| ShardHealth {
+name,
+leader: &shard.members[shard.leader.load(Ordering::Relaxed)],
+})
+.collect();
+shards.sort_by_key(|shard| shard.name);
+Json(serde_json::json!({ "status": "ok", "shards": shards }))
+}
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+let options = Options::parse();
+let config: Config = serde_json::from_str(&fs::read_to_string(&options.ring)?)?;
+let routes = Arc::new(Routes::load(config));
+println!("routing to {} shards", routes.shards.len());
+let app = Router::new()
+.route("/v1/keys/{key}", get(key).put(key).delete(key))
+.route("/healthz", get(health))
+.with_state(routes);
+let listener = TcpListener::bind(options.listen).await?;
+println!("listening on {}", listener.local_addr()?);
+axum::serve(listener, app).await?;
+Ok(())
+}
+
+Distributed Systems from the Ground Up Chapter 5. Consistent-Hash Request Router (LLD)
+HOP DEVICE / SUBSYSTEM
+TYPICAL
+P50
+TAIL
+P99 PRIMARY SOURCE OF TAIL LATENCY
+1 Client -> TLS /L7 LB -> kvrouter 0.45 ms 1.50
+ms
+Load-balancer queueing, TLS handshake on cold
+connections
+2 kvrouter Ring Binary Search + Leader
+Hint Load
+0.01 ms 0.05
+ms
+CPU scheduler preemption under high connection
+counts
+3 kvrouter -> Shard Leader Forward
+(fast path)
+0.25 ms 1.10
+ms
+Stale leader hint incurring one 421 redirect (+0.8 ms)
+4 Shard Leader Quorum Write (WAL +
+Cross-AZ)
+4.50 ms 16.00
+ms
+NVMe fsync stalls, leader election pause (~1.0 s)
+5 kvrouter -> Client Response Relay 0.20 ms 0.60
+ms
+Upstream socket buffer backpressure
+Total End-to-End Routed PUT 5.41 ms 19.25
+ms
+Shard quorum flush; router adds < 0.5 ms steady-
+state overhead
+5.8ProductionRequest-Routing Case Studies
+Production distributed stores choose between stateless proxy fleets and topology-aware smart clients depending on
+language heterogeneity and latency budgets:
+Amazon DynamoDB Request Routers: DynamoDB routes every API call through a horizontally scaled fleet of
+stateless Request Routers that terminate TLS, authenticate IAM signatures, and consult an in-memory partition
+metadata cache (MemDS) with a > 99.99% hit rate. Decoupling routing from storage lets DynamoDB split hot
+partitions and migrate replicas transparently across tens of thousands of storage hosts without exposing topology
+changes to SDKs.
+TiKV Placement Driver (PD) and Smart-Client Routing: TiKV eliminates the extra proxy hop by caching region-to-
+leader mappings inside the client SDK. When a region splits or elects a new leader, the contacted TiKV node returns
+NotLeader or EpochNotMatch , prompting the client to refresh only the stale region entry from PD and retry
+automatically.

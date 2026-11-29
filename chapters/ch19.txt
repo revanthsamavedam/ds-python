@@ -1,0 +1,777 @@
+IETF RFC 9420, The Messaging Layer Security (MLS) Protocol, 2023.
+L. Zhang, “Building Facebook Messenger”, Facebook Engineering Blog, 2011.
+
+Distributed Systems from the Ground Up Chapter 18. Real-Time Chat System
+WhatsApp Erlang BEAM Architecture. WhatsApp engineered its connection tier on Erlang/OTP running over tuned
+FreeBSD kernels, sustaining over 2 million concurrent persistent TCP connections on a single server through
+lightweight BEAM processes ( ~2 KB initial heap) and lock-free message passing. By restricting server-side storage to
+transient offline queues purged upon delivery receipt and encrypting payloads end-to-end with the Signal Double Ratchet
+protocol, WhatsApp keeps per-message storage and compute costs minimal.
+Slack Edge Cache (Flannel). Slack introduced Flannel, an application-level edge caching layer deployed in
+geographically distributed PoPs between desktop clients and central workspace shards. Flannel terminates WebSocket
+connections close to users, serves workspace metadata and channel-membership lookups from local memory, and
+coalesces reconnect storms after network blips so central database shards avoid thundering-herd bootstrap queries.
+KEY IDEA
+Treating the persistent WebSocket gateway as a replaceable delivery hint while anchoring canonical ordering to a per-
+conversation sequence number (`seq_id`) guarantees exact gapless history recovery even when connections drop mid-
+flight.
+EXPERIMENT
+In [`code/chatsim`](https://github.com/arpanpathak/cracking-the-systems-programming-interview/tree/prep-
+v2/distributed-systems-from-the-ground-up/code/chatsim), simulate a recipient disconnecting for `20` messages while
+two other participants interleave sends, then reconnect with the stale cursor. Verify that cursor-based range sync (`seq
+> last_seen`) reconstructs the identical total order on every device without duplicating previously delivered messages.
+COMMON PITFALL
+Broadcasting presence transitions (online, typing, idle) eagerly to every member of a `100,000`-user channel generates
+quadratic fan-out traffic that starves actual message delivery. Scope presence updates strictly to active viewport
+subscribers and throttle heartbeat refreshes to `30 to 60 s` intervals.
+
+19
+PaymentSystem
+ZERO-SUM LEDGER
+ATOMIC PHASES · PCI CDE
+Σ(delta_minor) == 0 · T+0 → T+2
++3884
++116
+-4000 EUR
+DOUBLE-ENTRY CONSERVATION
+T+0
+T+1
+T+2
+ISOLATED PCI VAULT
+19.PaymentSystem: SystemDesign
+A distributed payment platform orchestrates monetary transfers across payers, merchants, and external banking rails
+while maintaining an immutable, zero-sum accounting ledger. In contrast to caches, news feeds, or rate limiters where
+bounded staleness or occasional duplicate execution is an acceptable engineering trade-off, financial infrastructure
+operates under strict legal and monetary invariants: double-charging a card withdraws real funds from a customerʼs
+account, and recording an uncollected payment causes unrecoverable inventory loss. In this chapter, we design an
+architecture that places transactional correctness, auditability, and idempotent state recovery strictly ahead of raw
+availability.
+I N TH I S C H A P TE R , WE C OVE R
+19.1 Requirements and Capacity Envelope
+What appears to a shopper as an instantaneous checkout click is a multi-day distributed workflow spanning four
+autonomous parties: the issuing bank (holding the cardholderʼs account), the card network (Visa or Mastercard, routing
+messages and enforcing dispute rules), the acquiring bank / Payment Service Provider (PSP) (settling funds on behalf
+of the merchant), and the payment platform we design here. Every card payment traverses four distinct lifecycle stages:
+actors, use cases, verifiable functional requirements, strong-consistency SLOs, and storage, TPS, and 7-year
+audit capacity bounds
+idempotent HTTP/2 payment APIs, strict payment state machines, and relational ledger DDL using signed integer
+minor units
+PCI-DSS Cardholder Data Environment (CDE) isolation, EMV network tokenization, and non-CDE payment core
+architecture
+Stripe-style atomic-phase execution and recovery points that eliminate database locks during slow external PSP
+RPCs while modeling network timeouts as a first-class UNKNOWN state
+immutable double-entry ledger invariants, deterministic rounding/remainder allocation, and K -way hot-account
+sub-account sharding to eliminate row-lock serialization
+transactional outbox with WAL CDC, saga compensation semantics, and T+0 to T+2 three-way financial
+reconciliation across internal ledger, PSP clearing files, and bank statements
+failure matrices, financial SLIs, production architectures (Stripe, Adyen, Uber LedgerStore, TigerBeetle), and
+verification via code/paysim
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+Authorization (seconds; verifies funds and places a hold without moving cash), Capture (at shipment; confirms the final
+amount <= authorized amount), Settlement (T+1 to T+3 batch transfer of actual cash between banks), and Refund or
+Chargeback Dispute (possible for up to 120 to 180 days). Because external banking networks cannot participate in a
+distributed two-phase commit ( 2PC ) with our internal databases, we achieve financial correctness through idempotent
+state machines, immutable accounting journals, and automated reconciliation.
+Actors and Use Cases
+Three classes of external actors interact across the boundary of the payment platform (Figure 19-1).
+Figure 19-1. Actors and Use Cases of the Distributed Payment Platform.
+System Boundary: Distributed Payment Platform
+Idempotent orchestration · Double-entry ledger · PCI-DSS CDE vault
+Authorize & Capture Charge
+POST /v1/payments (Idempotency-Key)
+Full or Partial Refund
+POST /v1/payments/{id}/refunds
+Deliver Webhooks & T+1 Files
+Signed async status + clearing batch
+Query Double-Entry Ledger
+GET /v1/accounts/{id}/entries
+Run Three-Way Reconciliation
+Join Ledger vs. PSP vs. Bank (T+2)
+Merchant / Checkout
+Storefronts & billing APIs
+External PSP / Rail
+Card networks & banks
+Finance & Auditor
+Treasury & compliance
+Merchant requests always carry a caller-supplied Idempotency-Key and
+an opaque card token issued directly by the isolated PCI-DSS vault.
+External PSPs and banks act asynchronously outside the local ACID
+boundary, making webhooks and T+2 reconciliation mandatory.
+Figure 19-1 Actors, system boundary, and core use cases of the distributed payment platform.
+ACTOR OPERATION CONCRETE SCENARIO
+Merchant /
+Checkout Service
+Authorize, capture, or charge (POST
+/v1/payments)
+Collect payment for an order using an opaque card token and caller-
+supplied Idempotency-Key
+Merchant / Support
+System
+Full or partial refund (POST
+/v1/payments/{id}/refunds)
+Reverse all or part of a captured charge via append-only
+compensating ledger transactions
+External PSP / Card
+Network
+Asynchronous status webhook and
+T+1 clearing file
+Report delayed capture outcomes, interchange fees, FX settlement
+rates, or cardholder disputes
+Finance / Auditor Account journal query and daily
+three-way reconciliation
+Prove that every account balance equals the exact sum of its
+immutable ledger rows and matches bank statements
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+Functional Requirements
+NO. FUNCTIONAL REQUIREMENT
+0 The platform supports both single-step (authorize + capture) and two-step (authorize, followed by full or partial
+capture) charges in any ISO-4217 currency.
+1 Every mutating endpoint mandates a caller-supplied Idempotency-Key. Retries bearing the same key and identical request
+payload return the original cached result (including declines) with zero duplicate side effects; reusing a key with a different
+payload returns 422 Unprocessable Content.
+2 Every monetary state transition records balanced debit and credit entries in an append-only ledger whose signed integer
+amounts sum strictly to zero per transaction and currency (SUM(delta_minor) == 0). Existing rows are never updated or
+deleted.
+3 The platform supports full and multi-partial refunds whose cumulative amount never exceeds the captured amount,
+recorded exclusively as new reversing ledger entries.
+4 Raw Primary Account Numbers (PANs) and CVVs are strictly confined to an isolated PCI-DSS Cardholder Data Environment
+(CDE ) and never enter the payment core, ledger database, message broker, or application logs.
+5 An automated pipeline reconciles internal ledger records daily against PSP clearing files and bank settlement statements,
+surfacing unexplained cash breaks within 24 hours.
+Non-Functional Requirements and SLOs
+NO. PROPERTY TARGET SPECIFICATION ARCHITECTURAL CONSEQUENCE
+0 Consistency Strict ACID Serializability / Linearizability
+across idempotency keys, payment state, and
+ledger entries
+Synchronous 3-AZ quorum commit (PC/EC): refuse new
+charges during a quorum partition rather than risking
+unverified or duplicate mutations
+1 Durability Zero loss of any committed payment or ledger
+entry under any single host, disk, or AZ failure;
+7-10 year immutable audit retention
+3-AZ synchronous replication (Raft or PostgreSQL
+synchronous standby in a remote AZ) plus continuous
+encrypted WAL archival to WORM object storage
+2 Availability 99.99% core API availability (<= 4.3
+minutes/month) excluding external PSP
+outages
+Active-active stateless orchestrators across three AZs;
+automated multi-PSP failover routing when a single
+acquirer degrades
+3 Latency Core internal orchestration overhead p99 <= 40
+ms (excluding 200-3,000 ms external PSP RTT)
+Prohibits holding database transactions open during
+external network I/O; relies on short local ACID phases
+4 Scale 1,000 sustained payments/s (5,000 peak flash-
+sale TPS)
+86.4 million payments/day; requires hot-account
+sharding so high-fan-in merchant or fee rows do not
+serialize database writes
+Capacity and Resource Envelope
+Financial infrastructure is constrained by transactional lock contention, cross-AZ synchronous fsync latency, and
+multi-year regulatory retention, rather than raw network bandwidth:
+RESOURCE
+DIMENSION DERIVATION PROVISIONED BOUND
+Daily Payment
+Volume
+1,000 payments/s * 86,400 s 86.4M payments/day
+Daily Ledger
+Journal Rows
+86.4M payments * 3 entries (payer debit,
+merchant credit, platform-fee credit)
+~259M rows/day
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+RESOURCE
+DIMENSION DERIVATION PROVISIONED BOUND
+Daily Storage
+Growth
+259M rows * ~180 B (tuple + indexes) + 86.4M
+payment and idempotency rows (~300 B)
+~72 GB/day (~26 TB/year)
+7-Year Audit
+Retention
+Hot NVMe tier (90 days: ~6.5 TB) + immutable
+compressed Parquet/WORM archive (7 years)
+~6.5 TB active NVMe; ~35 TB cold WORM archive
+Peak ACID Write
+Rate
+5,000 peak TPS * 2 short local DB
+transactions/payment (Phase 1 intent + Phase 3
+finalize)
+10,000 ACID tx/s -> partitioned PostgreSQL (by
+merchant_id / account shard) or distributed SQL plus
+hot-account sharding
+19.2 External API, State Machine, and Data Contracts
+IdempotentHTTP/2 PaymentAPI
+Because HTTP POST is not inherently idempotent, every mutating request requires a caller-supplied Idempotency-Key
+header (scoped uniquely per (merchant_id, idempotency_key) ). Monetary values are represented strictly as signed 64-
+bit integers in the currencyʼs smallest minor unit paired with an ISO-4217 currency code ( 4000 with "EUR" denotes 40.00
+EUR ; 500 with "JPY" denotes 500 JPY , which has zero fractional subunits).
+Create a payment (initial attempt):
+Four behavioral contracts ensure idempotency protection holds under real network failures:
+1. Atomic Persistence: The idempotency key record, payment state transition, and ledger entries commit inside the
+same ACID database transaction. A crash can never commit a charge without also persisting its deduplication key.
+2. Caching Terminal Failures: Declines (such as 422 Unprocessable Content for insufficient funds) are cached under
+the key identically to successes. If a merchant already informed a customer that order-8 failed, a delayed retry
+POST /v1/payments HTTP/2
+Host: pay.example
+Authorization: Bearer sk_live_merchant_42
+Idempotency-Key: order-7
+Content-Type: application/json
+{
+"payer_account": "acct_ada",
+"merchant_account": "acct_shop_42",
+"payment_method_token": "tok_9f2a8c11",
+"amount_minor": 4000,
+"currency": "EUR",
+"capture_mode": "automatic"
+}
+HTTP/2 201 Created
+Location: /v1/payments/pay_9001
+Content-Type: application/json
+{
+"payment_id": "pay_9001",
+"state": "CAPTURED",
+"amount_minor": 4000,
+"currency": "EUR",
+"psp_reference_id": "psp_ref_01J9X7"
+}
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+must replay 422 rather than charging the card later once funds arrive.
+3. Concurrent In-Flight Exclusion: When a second request bearing an active Idempotency-Key arrives while the first
+is still running, the unique key lock returns 409 Conflict with Retry-After: 1 instead of launching a concurrent
+duplicate PSP call.
+4. Payload Fingerprinting: Storing the SHA-256 hash of the canonical request payload detects accidental key reuse
+(such as submitting 40000 cents under a key originally bound to 4000 cents) and rejects the call with 422
+Unprocessable Content .
+Strict Payment State Machine and Relational Schema
+Every payment transitions along a directed acyclic state machine guarded at the database layer by optimistic version
+checks ( WHERE payment_id = $1 AND state = 'PENDING_PSP' AND version = $2 ), making illegal transitions (such as
+DECLINED -> CAPTURED or double-capturing a settled charge) structurally impossible:
+Before examining the DDL below, note the role of each table: idempotency_keys tracks the request SHA-256 digest,
+current recovery_point , and serialized HTTP reply; payments holds the canonical state machine and the deterministic
+psp_reference_id shared with the external acquirer; and ledger_entries records immutable signed minor-unit deltas
+verified by a deferrable transaction-commit trigger asserting SUM(delta_minor) == 0 per (tx_id, currency) .
+CREATED -> PENDING_PSP -> AUTHORIZED -> CAPTURED -> SETTLED
+| | |
+v v v
+DECLINED VOIDED PARTIALLY_REFUNDED -> REFUNDED / DISPUTED
+CREATE TABLE idempotency_keys (
+merchant_id TEXT NOT NULL,
+idem_key TEXT NOT NULL,
+request_sha256 BYTEA NOT NULL,
+recovery_point TEXT NOT NULL, -- 'STARTED' | 'PENDING_PSP' | 'FINISHED'
+response_status INT,
+response_body JSONB,
+locked_at TIMESTAMPTZ NOT NULL,
+expires_at TIMESTAMPTZ NOT NULL,
+PRIMARY KEY (merchant_id, idem_key)
+);
+CREATE TABLE payments (
+payment_id TEXT PRIMARY KEY,
+merchant_id TEXT NOT NULL,
+psp_reference_id TEXT NOT NULL UNIQUE,
+amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
+currency CHAR(3) NOT NULL,
+state TEXT NOT NULL,
+version BIGINT NOT NULL DEFAULT 1,
+created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE ledger_entries (
+entry_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+tx_id UUID NOT NULL,
+account_id TEXT NOT NULL,
+currency CHAR(3) NOT NULL,
+delta_minor BIGINT NOT NULL CHECK (delta_minor <> 0),
+created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Deferrable constraint trigger verifies SUM(delta_minor) = 0 per (tx_id, currency) at COMMIT.
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+19.3 System Architecture: PCI-DSS Isolation and Async Clearing
+We enforce two explicit structural boundaries across the payment platform: a security boundary isolating raw card
+numbers inside a minimal PCI-DSS Cardholder Data Environment (CDE), and a transactional boundary separating short
+local ACID commits from slow external PSP network calls and multi-day settlement pipelines (Figure 19-2).
+Figure 19-2. Payment Platform Architecture with PCI-DSS CDE Isolation and Async Clearing.
+Merchant / Checkout
+POST /v1/payments
+Payment API Gateway
+mTLS · AuthZ · Rate Limit
+PCI-DSS Vault Zone (CDE)
+Isolated VPC · Zero PANs leave CDE
+Tokenization Vault & HSM
+PAN <-> tok_9f2a · EMV
+Direct egress to PSPs
+Non-CDE Payment Core
+3-AZ quorum · Opaque tokens
+Payment Orchestrator (Stateless · 12 Pods)
+Atomic phases · Zero DB locks during PSP RPC
+Core Ledger & Idempotency DB (3-AZ Quorum)
+idempotency · payments · ledger · outbox
+External PSPs & Card Rails
+Issuer <-> Visa/MC <-> Acquirer
+RTT 200-5000 ms · Unreliable
+Webhooks + T+1 Clearing
+Async Clearing & Recovery
+Ledger · Webhooks · T+2 Recon
+CDC Outbox -> Kafka
+Debezium WAL tailing
+Poller & Webhooks
+Resolves UNKNOWN state
+T+1 / T+2 Reconciler
+Ledger vs. PSP vs. Bank
+WAL outbox
+Webhooks / Poll
+T+1 Clearing
+1
+2
+3
+4
+5 6
+Solid wires trace the synchronous payment critical path (steps 1-4); dashed wires show
+isolated PCI detokenization, CDC outbox publishing (5), and async T+1/T+2 clearing (6).
+Isolating raw card numbers inside the PCI-DSS CDE vault removes the payment
+core, ledger, Kafka, and analytics pipelines from PCI compliance scope.
+Figure 19-2 Payment platform architecture with PCI-DSS CDE isolation and asynchronous settlement.
+Component Responsibilities and Failure Domains
+COMPONENT
+COMPLIANCE
+SCOPE STATE HELD FAILURE IMPACT AND MITIGATION
+Tokenization Vault
+and HSM
+PCI-DSS CDE Encrypted PAN <-> opaque
+token (tok_*), HSM key
+material
+Isolated VPC with direct egress allow-list to card
+networks; active-active across three AZs; keeps the
+entire payment core out of PCI audit scope
+Payment API
+Gateway
+Non-CDE None (stateless mTLS , auth,
+fail-closed rate limit)
+Multi-AZ active-active deployment; rejects malformed
+or unauthorized calls at ingress
+Payment
+Orchestrator (x12)
+Non-CDE None (stateless atomic-
+phase runner)
+Pod crash mid-flight leaves durable PENDING_PSP
+recovery point in DB; caller retries or pollers resume
+safely
+Core Ledger and
+Idempotency DB
+Non-CDE idempotency_keys,
+payments, ledger_entries,
+outbox_events
+3-AZ synchronous quorum (Raft or Postgres sync
+standby); rejects writes during quorum loss rather than
+risking split-brain double charges
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+COMPONENT
+COMPLIANCE
+SCOPE STATE HELD FAILURE IMPACT AND MITIGATION
+CDC Outbox Relay
+(Debezium)
+Async Tier WAL replication slot offset Streams committed outbox_events into Kafka with at-
+least-once delivery; downstream consumers
+deduplicate by event_id
+Pending Poller and
+Webhooks
+Async Tier Polling queue and webhook
+deduplication keys
+Resolves UNKNOWN payments via PSP status queries and
+verifies HMAC-signed PSP webhooks
+T+1 / T+2
+Reconciliation
+Engine
+Async Tier Clearing and bank statement
+snapshots
+Executes deterministic three-way join across internal
+ledger, PSP clearing files, and bank cash statements
+19.4 Atomic-Phase Idempotencyand UnknownOutcomes
+Opening a database transaction, holding row locks while issuing a remote HTTP call to an external PSP ( 200 ms to 5,000
+ms ), and committing when the PSP replies fails catastrophically under production concurrency. By Littleʼs Law ( L =
+lambda * W ), sustaining 1,000 TPS across a 2 -second PSP slowdown holds 2,000 database connections and row locks
+open simultaneously, exhausting connection pools and cascading a single acquirerʼs latency spike into a total platform
+outage.
+Following the pattern documented by Stripe and Airbnb, we decompose every payment into Atomic Phases separated by
+durable recovery points, enforcing one strict invariant: no external network RPC may ever execute inside an open
+database transaction (Figure 19-3).
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+Figure 19-3. Atomic-Phase Idempotency and Recovery Points Across Unreliable PSP Calls.
+Phase 1: Local ACID Transaction (< 5 ms), Reserve Key and Intent
+Recovery point: STARTED -> PENDING_PSP (zero external network I/O)
+Lock Idempotency Key
+Verify SHA-256 hash
+Insert PENDING Row
+Assign stable psp_ref_id
+Post Hold & COMMIT
+Release DB locks now
+1 2
+Phase 2: External PSP RPC (200-5,000 ms), Zero Database Locks Held
+Deterministic psp_ref_id deduplicates retries; timeout leaves payment UNKNOWN
+Call PSP Authorize
+Idempotent psp_ref_id
+Definite Reply
+APPROVED or DECLINED
+Timeout / 5xx / Crash
+Outcome = UNKNOWN
+4
+Phase 3: Finalize ACID Transaction (< 5 ms), Commit Ledger and Reply
+Conditional update WHERE state = PENDING_PSP; retries replay cached response
+If APPROVED
+CAPTURED + ledger + outbox
+If DECLINED
+DECLINED + cache 422 reply
+If UNKNOWN
+Keep PENDING; poller queries
+3
+5 6
+Holding a database transaction open across a 3-second PSP
+call exhausts connection pools and causes cascading outages.
+If the orchestrator crashes after Phase 1 (1-2) or during Phase 2 (3-4), a retry bearing the same
+Idempotency-Key observes PENDING_PSP and queries the PSP by psp_ref_id before finalizing (5-6).
+Figure 19-3 Three-phase atomic execution decoupling local ACID transactions from unreliable external PSP network calls.
+Treating UNKNOWN as a First-Class Durable State
+When Phase 2 times out after 5 seconds , receives an HTTP 502 , or suffers an orchestrator crash before reading the
+socket, the outcome at the issuing bank is genuinely unknown. Marking the payment DECLINED on timeout invites the
+customer to retry with a new order, double-charging their card when the first charge actually settled. Conversely, blindly
+re-submitting a new charge without the deterministic psp_reference_id persisted in Phase 1 causes the PSP to process
+two separate charges.
+Instead, the payment remains durably in PENDING_PSP until one of three convergent paths resolves it:
+1. Idempotent Caller Retry: A retry carrying the same Idempotency-Key reads recovery_point = 'PENDING_PSP' ,
+skips Phase 1, and queries or re-submits to the PSP using the persisted psp_reference_id .
+2. Signed PSP Webhook: When the PSP completes settlement asynchronously, its HMAC-verified webhook triggers
+Phase 3 via a conditional transition ( WHERE state = 'PENDING_PSP' ).
+3. Background Status Poller: A sweeper inspects payments remaining in PENDING_PSP past 30 seconds , queries the
+PSP status endpoint with exponential backoff, and drives them to CAPTURED , DECLINED , or manual operations
+escalation after 24 hours .
+Advance through the interactive step-by-step trace below to observe how durable PENDING intent and a stable PSP
+reference resolve a dropped network reply without double-charging:
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+A charge whose outcome is unknown
+Step 1 of 6.
+PAYMENT 9004 IN OUR SYSTEM
+state: pending
+no entries yet
+THE CARD NETWORK
+has not heard of it
+WHAT HAPPENS
+the payment is recorded as pending
+Before anything is sent to the card network, the payment
+is stored in our own system in the state pending, with a
+reference of our choosing. If we crash in the next step,
+the record will tell us what we were doing.
+Interactive Trace 19.A Step-by-step recovery from a dropped card-network reply using durable PENDING state and a stable
+reference. Use Next and Back to step through.
+19.5 Immutable Double-Entry Ledger and Hot-Account Sharding
+Mutating a single accounts.balance column in place destroys audit provenance and permits partial-update corruption if a
+crash occurs between debiting one account and crediting another. Financial systems instead implement double-entry
+bookkeeping: every monetary movement appends an immutable set of journal rows whose signed minor-unit deltas sum
+strictly to zero ( SUM(delta_minor) == 0 ). Any bug that fails to balance a transfer violates the database constraint and
+aborts the transaction before committing corrupt state.
+ExactMonetaryArithmetic and Deterministic Rounding
+Binary IEEE-754 floating-point values ( f32 / f64 ) cannot represent decimal tenths exactly ( 0.10 + 0.20 != 0.30 in
+binary), accumulating unexplained cent discrepancies across millions of percentage fees and currency conversions.
+Storing all amounts as signed 64-bit integer minor units paired with an ISO-4217 currency code guarantees exact integer
+arithmetic. Whenever a percentage fee or multi-way payout split produces a fractional cent (such as dividing 100 cents
+across 3 recipients), the ledger applies a deterministic rounding policy (round-half-even or largest-remainder allocation)
+and routes the exact integer remainder to a designated remainder account so the transaction remains strictly zero-sum.
+Executing code/paysim validates idempotent replay ( order-7 , order-9 ), cached refusal replay ( order-8 ), and zero-sum
+conservation ( 10,000 cents total before and after all operations):
+$ cargo run --release -p paysim
+start: {"ada": 10000, "shop": 0}, total 10000
+order-7: 4000 cents from ada to shop: Done, ada has 6000
+order-7: 4000 cents from ada to shop: Done, ada has 6000
+order-8: 9000 cents from ada to shop: Refused, ada has 6000
+order-9: 6000 cents from ada to shop: Done, ada has 0
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+Inspect the append-only journal mechanics across two charges and an immutable reversing refund below:
+2 entries for every movement
+Step 1 of 5.
+LEDGER: ENTRIES ARE ADDED AND NEVER CHANGED
+BALANCES: THE SUM OF EACH ACCOUNT'S ENTRIES
+ada 10000
+shop 0
+SUM OF ALL ENTRIES
+0
+Ada has 10000 cents and the shop has none. The ledger of
+movements is empty. Amounts are whole numbers of cents
+throughout.
+Interactive Trace 19.B Append-only double-entry ledger recording charges and an immutable reversing refund with invariant zero-
+sum balance. Use Next and Back to step through.
+Eliminating Hot-Account Row-Lock Serialization
+At 1,000-5,000 TPS, maintaining a single materialized balance row per account introduces severe row-level lock
+contention on high-fan-in accounts such as acct:platform_fees , a global PSP clearing account, or a flagship merchant
+during a flash sale. Executing SELECT balance FROM accounts WHERE id = 'platform_fees' FOR UPDATE on every payment
+serializes all concurrent transactions behind a single database row lock, collapsing write throughput regardless of cluster
+size.
+We eliminate hot-account serialization through two complementary designs (Figure 19-4):
+order-9: 6000 cents from ada to shop: Done, ada has 0
+end: {"ada": 0, "shop": 10000}, total 10000
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+Figure 19-4. Immutable Double-Entry Ledger Invariant and Hot-Account Sub-Account Sharding.
+Immutable Double-Entry Journal
+Append-only rows · Integer cents · SUM == 0
+tx_9001 (Charge EUR 40.00)
+DEBIT customer_ada -4000 EUR
+CREDIT merchant_42 +3884 EUR
+CREDIT platform_fee +116 EUR (sum=0)
+tx_9044 (Append-Only Refund)
+DEBIT merchant_42 -3884 EUR
+DEBIT platform_fee -116 EUR
+CREDIT customer_ada +4000 EUR (sum=0)
+Accounting Invariants
+1. int64 minor units + ISO-4217 code
+2. Explicit remainder bucket on splits
+3. Trigger enforces zero-sum per tx_id
+Hot-Account Contention Sharding
+Eliminates row-lock queues on high-TPS accounts
+Bottleneck: Single Merchant Row
+1,000 TPS SELECT ... FOR UPDATE
+Serializes payments on one lock
+Write Fan-Out: hash(payment_id) %K
+Distributes credits across K=16 buckets
+m42#0
+Lock-free
+m42#1
+Lock-free
+m42#2
+Lock-free
+m42..#15
+Lock-free
+1
+Async Balance Rollup
+Master = SUM(sub_accounts #0..#15)
+Periodic checkpoints bound read scan
+2
+Double-entry bookkeeping converts data corruption into a verifiable
+conservation law: every transaction sums strictly to zero.
+Hot-account sharding fans out concurrent credits across sub-account buckets (1) and periodically rolls up
+balances asynchronously (2); debit accounts enforcing strict overdraft checks use single-owner partitions.
+Figure 19-4 Zero-sum double-entry invariants and K -way sub-account sharding for high-contention credit accounts.
+1. K -Way Sub-Account Sharding (Credit-Heavy Clearing and Fee Accounts): Partition high-TPS credit accounts
+logically into K sub-accounts ( merchant_42#0 through merchant_42#15 ) selected deterministically by
+hash(payment_id) % K . Concurrent credits lock independent rows across K buckets, scaling throughput linearly
+by factor K . A periodic asynchronous rollup worker writes balance checkpoints ( SUM(sub_accounts #0..#15) ),
+bounding read query cost to entries created since the latest checkpoint.
+2. Single-Threaded Partitioned Ledger Engines (High-TPS Debit Accounts): Debit accounts enforcing strict
+synchronous non-negative overdraft checks cannot split debits arbitrarily across independent rows without risking
+concurrent overdrafts. Workloads demanding 100,000+ debit TPS on hot accounts route account partitions to
+dedicated single-threaded, memory-first, Raft -replicated ledger engines (such as TigerBeetle) that execute
+batched double-entry transfers sequentially in microseconds with zero SQL lock overhead.
+Cross-Service Consistency: Transactional Outbox and Sagas
+Publishing a PaymentCaptured event to Kafka directly from application code after committing the database transaction
+creates a dual-write hazard: a process crash between the two commits money without notifying order fulfillment,
+whereas publishing before commit emits phantom events on rollback. Phase 3 resolves this by inserting an
+outbox_events row inside the exact same ACID transaction as the ledger entries. A Change Data Capture (CDC) relay
+(such as Debezium tailing the PostgreSQL WAL) streams committed outbox rows into Kafka with at-least-once delivery,
+while downstream consumers deduplicate by event_id .
+For business workflows spanning independent services (inventory reservation, loyalty points, and card capture), an
+orchestrator executes a Saga: a sequence of local transactions paired with idempotent compensating transactions on
+failure. Reversible local steps (inventory holds) execute before irreversible external steps (card capture) so partial failures
+unwind cleanly.
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+19.6 Three-Way Reconciliation and Multi-Currency FX
+Because external PSPs, card networks, and settlement banks operate outside our ACID boundary, internal records can
+diverge from actual bank cash due to delayed chargebacks, silent PSP duplicate processing, FX rate movement between
+authorization ( T+0 ) and settlement ( T+2 ), or variable interchange fees. We run an automated Three-Way Financial
+Reconciliation Pipeline daily to detect and classify these breaks (Figure 19-5).
+Figure 19-5. Three-Way Financial Reconciliation Pipeline Across T+0 to T+2 Settlement.
+Internal Ledger
+Immutable T+0 entries
+Source of intent
+PSP Clearing File
+T+1 batch (fees & FX)
+Source of capture
+Bank Statement
+T+2 MT940 / ISO 20022
+Source of cash truth
+Reconciliation Engine
+Deterministic 3-way join
+Join Keys
+psp_ref_id + currency
+amount + date
+Automated Checks
+1. Exact 1 1 1 match
+2. T+1/T+2 cutoff window
+3. Fee & FX variance
+4. Duplicate / orphan alert
+2
+Matched & Settled
+Clear suspense -> cash
+Timing Difference
+Carry T+1; alert > 72h
+Fee / FX Variance
+Book adjusting entry
+Critical Break
+Page SRE + hold payout
+1 3
+Reconciliation ingests three independent truth sources (1), executes deterministic joins and
+variance checks (2), and routes breaks to automated settlement or SRE escalation (3).
+Classifying breaks into timing differences versus genuine cash shortfalls prevents
+alert fatigue while catching duplicate charges or missing settlements within 24 hours.
+Figure 19-5 Automated three-way reconciliation pipeline across T+0 intent, T+1 clearing, and T+2 cash settlement.
+Clearing Suspense Accounts and Multi-Currency Conservation
+Double-entry accounting prevents premature merchant payouts by routing captured funds through explicit clearing
+suspense accounts:
+1. On Capture ( T+0 ): Debit clearing:psp_receivable , Credit merchant:pending_payout and platform:fee_revenue .
+2. On Bank Settlement ( T+2 ): Debit bank:operating_cash , Credit clearing:psp_receivable . When cross-currency
+settlement occurs (for example, payer billed EUR and merchant settled USD ), each currency maintains an
+independently balanced zero-sum pair bridged through explicit fx:trading_eur and fx:trading_usd clearing
+accounts so single-currency conservation holds everywhere.
+3. Deterministic Break Classification: Unmatched records route into Timing Differences (in-flight UTC cutoff items
+aged out after 72 hours), Fee or FX Variances (auto-booked to a tracked variance account within configured
+tolerances), and Critical Breaks (duplicate charges or missing bank cash), which page on-call engineers and
+automatically freeze affected merchant payout releases until resolved.
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+19.7 Security, Failure Modes, Production Systems, and Verification
+PCI-DSS Scope Minimization and Network Tokenization
+Storing, transmitting, or logging raw 16-digit PANs pulls every server, database, message broker, and log aggregator
+touching that data into full PCI-DSS Level 1 audit scope. The checkout client submits raw card fields directly to the
+isolated Tokenization Vault (via hosted iframe or direct TLS session into the CDE), receiving an opaque token
+( tok_9f2a8c11 ) safe for storage in the Non-CDE core. Modern platforms additionally replace static PANs with EMV
+Network Tokens (Visa Token Service and Mastercard MDES), which automatically update expired credentials and
+cryptographically bind tokens to a single merchant domain, raising authorization approval rates while removing raw PAN
+exposure.
+Failure and Recovery Matrix
+FAILURE SCENARIO BLAST RADIUS AUTOMATED RECOVERY AND PRESERVED INVARIANT
+Client Connection
+Drops Before Reply
+Single payment Client retries with same Idempotency-Key; returns cached response or resumes
+from PENDING_PSP with zero double charge
+PSP Timeout / 5xx in
+Phase 2
+Single payment or
+one acquirer rail
+Zero DB locks held; payment remains PENDING_PSP (UNKNOWN) and resolves via
+webhook or status poller using psp_reference_id; circuit breaker routes new
+traffic to secondary PSP
+Core Ledger Primary
+Crash / AZ Loss
+All writes for 1-3 s Synchronous 3-AZ quorum promotes up-to-date standby with zero RPO (0 lost
+transactions); incoming charges receive 503 during failover
+Duplicate PSP
+Webhook Delivery
+Single payment Conditional transition WHERE state = 'PENDING_PSP' plus unique webhook
+event_id table guarantees single application
+High-TPS Merchant
+Row-Lock Spike
+Hot merchant / fee
+account
+K=16 logical sub-account sharding eliminates serial row locks while async rollup
+preserves exact master balances
+Bank Settlement
+Shortfall
+Financial integrity T+2 three-way reconciliation raises a Critical Break alert within 24 hours and holds
+affected payout disbursements
+Financial Observability: SLIs and Alerts
+Four specialized signals monitor financial integrity beyond standard HTTP metrics: authorization approval rate
+segmented by issuer BIN, country, and PSP (a sudden > 3% drop exposes acquirer regressions even while HTTP status
+remains 200 ); a continuous ledger conservation verifier asserting SUM(delta_minor) == 0 per tx_id and currency
+( SEV-1 on any non-zero sum); pending payment aging alerting when payments linger in PENDING_PSP past 15 minutes ;
+and unreconciled suspense aging escalating funds remaining in clearing:psp_receivable past T+3 .
+How Production Systems Implement Payments
+PRODUCTION
+SYSTEM CORE ARCHITECTURE ARCHITECTURAL DISTINCTION
+Stripe Atomic-phase idempotency keys, sharded
+relational ledger, isolated PCI vault
+Formalized recovery-point idempotency strictly separating
+ACID transactions from external network RPCs, paired with
+multi-acquirer smart retries
+Adyen Unified platform connected directly to
+Visa/Mastercard card schemes
+Removes intermediate gateway hops to cut latency and boost
+authorization rates; native three-way settlement reconciliation
+Uber
+(LedgerStore)
+Immutable, cryptographically tamper-evident
+append-only double-entry store
+Enforces immutability and Merkle-tree audit verification at the
+storage engine layer across billions of daily entries
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+PRODUCTION
+SYSTEM CORE ARCHITECTURE ARCHITECTURAL DISTINCTION
+TigerBeetle Purpose-built distributed financial
+accounting database (Viewstamped
+Replication + io_uring)
+Executes strict double-entry transfers in single-threaded
+deterministic batches (1M+ TPS), eliminating SQL hot-account
+lock contention natively
+Verification in the Repository
+Run the payment ledger and idempotency simulation. Execute cargo run --release -p paysim in code/ to verify
+idempotent deduplication ( order-7 , order-9 ), cached insufficient-funds refusal replay ( order-8 ), and strict zero-
+sum double-entry conservation across all operations.
+Engineering Glossary
+TERM DEFINITION
+Atomic Phase /
+Recovery Point
+Structuring a payment workflow into short local ACID transactions separated from slow external RPCs so
+retries resume cleanly without holding DB locks across network I/O.
+Double-Entry Ledger Append-only accounting model in which every monetary transfer records balanced debit and credit rows
+summing strictly to zero per currency.
+Hot-Account Sharding Partitioning high-TPS credit accounts (such as platform fees or clearing suspense accounts) into K
+logical sub-accounts to remove serial database row-lock contention.
+PCI-DSS CDE Cardholder Data Environment: network-isolated security perimeter confining raw PANs to a tokenization
+vault and HSM so the payment core stays out of compliance scope.
+Three-Way
+Reconciliation
+Automated daily join across internal ledger records (T+0), PSP clearing files (T+1), and bank statements
+(T+2) to surface and classify cash discrepancies.
+Transactional Outbox Writing domain events in the same ACID database transaction as ledger mutations and streaming them
+via WAL CDC to prevent dual-write drift.
+References
+19.8 End-to-End Request Lifecycle and Production Case Studies
+Hop-by-Hop Request Lifecycle and Latency Budget
+An online card charge ( POST /v1/payments ) spans six strict isolation boundaries, separating fast local ACID state
+transitions from slow external card-network authorization RPCs within a p99 end-to-end latency budget of 800 to 1,500
+ms (dominated by the issuing bank).
+B. Leach, “Implementing Stripe-like Idempotency Keys in Postgres”, brandur.org, 2017.
+Stripe Engineering, “Designing robust and predictable APIs with idempotency”, 2017.
+J. Chew, “Avoiding Double Payments in a Distributed Payments System”, Airbnb Engineering Blog, 2019.
+Uber Engineering, “LedgerStore: A Ledger Database for High-Volume Financial Data”, 2023.
+TigerBeetle Architecture Documentation, “Strict Serializability and Double-Entry Accounting at Scale”.
+H. Garcia-Molina and K. Salem, “Sagas”, ACM SIGMOD, 1987.
+J. Gray and A. Reuter, Transaction Processing: Concepts and Techniques, Morgan Kaufmann, 1992.
+
+Distributed Systems from the Ground Up Chapter 19. Payment System
+HOP BOUNDARY PAYLOAD
+TYPICAL
+LATENCY
+BUDGET
+1. Checkout Client to PCI Vault / Edge Tokenization Browser or SDK posts raw PAN directly to the
+isolated PCI-DSS CDE vault over TLS 1.3 and
+receives an opaque tok_... surrogate token
+40 to 90 ms
+2. Merchant Backend to Payment API Gateway Signed HTTPS POST carrying Idempotency-Key,
+amount_minor, currency, and tok_... (zero raw
+card data crosses the core API)
+15 to 35 ms
+3. Payment Orchestrator to Ledger DB (Atomic Phase 1) Short local ACID transaction inserting the
+idempotency lock (IN_PROGRESS) and validating
+payload fingerprint before releasing DB locks
+8 to 20 ms
+4. Payment Orchestrator to External Acquirer / Card Network ISO 8583 or REST authorization request
+forwarded through the acquiring bank and
+Visa/Mastercard switch to the cardholderʼs
+issuing bank
+350 to 900
+ms (external)
+5. Orchestrator to Double-Entry Ledger DB (Atomic Phase 2) ACID commit appending balanced debit/credit
+journal entries, updating payment state to
+CAPTURED, and recording the outbox event
+10 to 25 ms
+6. Outbox Relay to Webhook / Settlement Pipeline Asynchronous WAL CDC delivery notifying the
+merchant webhook endpoint and queueing the

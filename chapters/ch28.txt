@@ -1,0 +1,1438 @@
+FIX-standardized fixed-offset binary wire protocol allowing zero-copy, zero-allocation encoding and
+decoding of financial messages.
+Pre-Trade Risk Check In-RAM validation of credit limits, order size caps, fat-finger price collars, and firm kill switches
+executed before an order mutates the book.
+Active-Passive
+Deterministic Standby
+Isolated replica consuming the exact same sequenced journal in lockstep to hold an identical order
+book ready for sub-50-ms failover.
+References
+KEY IDEA
+Single-threaded deterministic event processing over a preallocated ring buffer avoids locks, atomic contention, and
+cache-line bouncing on the critical matching path, while turning fault tolerance into exact state-machine replication
+of the sequenced input log.
+EXPERIMENT
+Execute cargo run --release -p matchsim and trace order 5 , order 6 , and order 7 . Confirm that resting orders
+at the same price execute in strict FIFO arrival order, incoming crossing orders receive passive price improvement,
+and total traded plus resting shares conserve the exact submitted volume.
+COMMON PITFALL
+Using floating-point types ( f64 ) for prices or wall-clock timestamps inside the matching core introduces rounding
+drift and nondeterminism between primary and standby replicas. Prices must use fixed-point integer ticks, and all
+time-dependent expirations must derive from sequencer-stamped logical timestamps.
+M. Fowler, “The LMAX Architecture”, martinfowler.com, 2011.
+
+Distributed Systems from the Ground Up Chapter 27. Stock Exchange Matching Engine
+M. Thompson, D. Farley, M. Barker, P. Gee, and A. Stewart, “Disruptor: High Performance Alternative to Bounded
+Queues for Exchanging Data Between Concurrent Threads”, LMAX Technical Paper, 2011.
+FIX Trading Community, Simple Binary Encoding (SBE) Technical Specification and FIX 5.0 Session Layer.
+Nasdaq, OUCH Order Entry Protocol, TotalView-ITCH Market Data Specification, and MoldUDP64 Transport
+Specification.
+IEX Exchange, “IEX Speed Bump Technical Overview”, Investors Exchange Documentation.
+Real Logic / Adaptive, Aeron Cluster: Fault-Tolerant Deterministic State Machine Replication Documentation.
+
+Chapter 28: Click Aggregation
+28
+Click Aggregation
+STREAMING WINDOWS
+EVENT-TIME WATERMARKS
+Event time + watermark + late side
+WINDOW T+0 WINDOW T+1 WINDOW T+2
+WATERMARK
+LATE EVENT
+Online advertising platforms bill advertisers per valid click while simultaneously driving live campaign dashboards and
+real-time budget pacing. Counting clicks over a clean, ordered, finite file in an overnight batch job is elementary, yet
+running once per day leaves advertisers blind for 24 hours and allows exhausted budgets to overspend for hours. Real-
+time click streams invert every assumption of batch processing: mobile devices buffer clicks inside tunnels and flush
+them minutes or hours late, network packets arrive out of order, browsers retry unacknowledged beacons and create
+duplicates, and stream processors crash mid-window while holding partial aggregates in memory. Because advertisers
+pay real money per aggregated click, overcounting by 2% triggers billing disputes and undercounting by 2% forfeits
+revenue directly. In this chapter, I design a distributed real-time click aggregation pipeline combining stateless high-
+availability ingestion, event-time tumbling windows with heuristic watermarks, Chandy-Lamport asynchronous
+checkpointing, hot-ad two-stage pre-aggregation, and audit-grade batch reconciliation.
+I N TH I S C H A P TE R , WE C OVE R
+28.1 Requirements, Actors, and CapacityBounds
+Click aggregation bridges two conflicting operational demands: sub-minute freshness for live advertiser dashboards and
+budget pacing, and exact financial completeness for end-of-month invoicing. No unbounded streaming system can
+guarantee both instantaneous emission and 100% completeness simultaneously because an arbitrary offline device can
+actors, use cases, verifiable functional and non-functional requirements, non-goals, and billion-click capacity
+bounds
+high-availability click ingestion endpoints, live OLAP count/Top-K APIs, Avro event envelopes, and idempotent
+ReplacingMergeTree schemas
+control-plane stream orchestration and schema management separated from the speed-layer streaming path and
+immutable archive reconciliation path
+event-time versus processing-time semantics, client clock-skew clamping, heuristic watermarks with idle-
+partition handling, allowed lateness, and late-event side outputs
+Chandy-Lamport asynchronous barrier snapshots for effectively-once state recovery, hot-ad salting with two-
+stage pre-aggregation, HyperLogLog distinct counts, and click-fraud deduplication
+failure recovery matrices, streaming SLIs, production architectures (Apache Flink, Google MillWheel and Photon,
+Meta Scuba), and simulation verification via code/clicksim
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+always deliver an older click later. We resolve this fundamental tension explicitly by publishing two clearly labeled grades
+of results: fast provisional counts emitted from the real-time stream within seconds, and immutable final counts
+produced after reconciling stragglers from an immutable raw-event archive.
+Actors and Use Cases
+Three external actors interact across the ad-click aggregation boundary (Figure 28-1).
+Figure 28-1. Actors and Use Cases of the Real-Time Ad-Click Aggregation Pipeline.
+System Boundary: Real-Time Ad-Click Aggregation Pipeline
+High-throughput click ingestion · Event-time windows · Exact billing reconciliation
+Ingest Raw Ad-Click Events
+POST /v1/clicks (ad_id, event_ts)
+Deduplicate & Filter Bot Clicks
+Drop duplicate click_id & invalid traffic
+Aggregate 1-Min Event-Time Counts
+Tumbling windows with watermarks
+Query Live Campaign Top-K Counts
+GET /v1/ads/{id}/clicks?window=1m
+Reconcile Final Billing Counts
+Batch replay from raw immutable archive
+Visitor Browser / SDK
+Ad click telemetry beacon
+Advertiser Dashboard
+Live campaign analytics
+Billing & Fraud Engine
+Invoicing & bot filtering
+Ad-click pipelines balance low-latency live dashboards against audit-grade
+billing accuracy by pairing streaming aggregation with immutable raw-log replay.
+Every click carries a client-generated event timestamp and unique click identifier so
+downstream processors can deduplicate retries and group events by occurrence time.
+Figure 28-1 Actors, system boundary, and core use cases of the real-time ad-click aggregation pipeline.
+ACTOR OPERATION CONCRETE SCENARIO
+Visitor Browser
+/ SDK
+Report raw ad-click telemetry (POST
+/v1/clicks)
+Mobile SDK emits a signed click beacon carrying a client-generated
+click_id and event_ts, retrying automatically on transient network
+timeouts
+Advertiser
+Dashboard
+Query live 1-minute counts and Top-K
+campaigns (GET /v1/ads/{id}/clicks)
+A marketing analyst tracks campaign clicks minute-by-minute within
+30 s of occurrence and watches real-time Top-K trending ads
+Billing and
+Fraud Engine
+Filter invalid bot traffic and compute
+final invoices
+Fraud pipeline drops forged or high-velocity bot clicks; nightly
+reconciliation computes exact immutable daily totals for advertiser
+billing
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+Functional Requirements
+NO. FUNCTIONAL REQUIREMENT
+0 Every click beacon submitted by an authorized browser or mobile SDK is accepted with minimal latency and persisted
+durably with both its client event_ts and collector ingest_ts.
+1 The system aggregates valid clicks per advertisement into 1-minute event-time tumbling windows and exposes provisional
+counts within 30 s of each windowʼs close.
+2 Clicks delayed in transit are attributed to the exact minute in which they occurred (event_ts), rather than the minute in
+which they reached the server (ingest_ts).
+3 Duplicate click deliveries caused by client retries or at-least-once broker redelivery are deduplicated by click_id and
+counted at most once.
+4 The system exposes live Top-K advertisement rankings over recent sliding or tumbling windows and explicitly labels every
+returned count as PROVISIONAL or FINAL.
+5 Every raw click is retained immutably in long-term object storage so nightly reconciliation produces exact FINAL billing
+counts and historical bugs or fraud-rule updates can be reprocessed cleanly.
+Non-Functional Requirements and SLOs
+NO. PROPERTY TARGET SPECIFICATION ARCHITECTURAL CONSEQUENCE
+0 Accuracy FINAL billing counts exact (0% drift from
+raw archive after fraud filter); PROVISIONAL
+counts within 1% of FINAL
+Event-time watermarking + allowed-lateness upserts
+paired with immutable raw Parquet archive reconciliation
+1 Freshness Provisional 1-minute window counts visible
+in OLAP within 30 s (p99) of window end
+Continuous stateful stream processing (Flink) with tuned
+watermark lag (10 to 15 s) and streaming OLAP
+ingestion
+2 Ingestion
+Availability
+99.99% availability for POST /v1/clicks
+(strictly prioritized over dashboard query
+availability)
+Stateless edge collectors perform minimal validation and
+append directly to a 3-AZ Kafka log with zero
+synchronous dependency on downstream processors
+3 Durability Zero loss of any 202 Accepted click across
+single broker or AZ failure
+Kafka acks=all across 3 replicas
+(min.insync.replicas=2) plus continuous archival to
+erasure-coded object storage
+4 Consistency Eventual and revisable for PROVISIONAL
+counts; immutable and strongly consistent
+once marked FINAL
+Idempotent keyed upserts in OLAP (ReplacingMergeTree
+/ upsert primary key) with explicit finality flag
+5 Scale 1B clicks/day (~11.6k avg/s), 100,000 peak
+clicks/s, 1M active advertisements
+Partitioned Kafka log, parallel stateful Flink subtasks with
+hot-ad salting, and distributed columnar OLAP
+Observe the deliberate availability asymmetry in Requirement 2: a dashboard outage lasting 60 seconds is a temporary
+annoyance whose data remains intact, whereas a dropped POST /v1/clicks request destroys billable revenue
+permanently because the visitor will not click again. Decoupling stateless collectors behind a durable partitioned log
+isolates revenue-critical ingestion from downstream processing bugs or OLAP maintenance.
+Non-Goals and Out-of-Scope Boundaries
+Four surrounding ad-tech systems sit outside this aggregation pipeline:
+Real-time bidding (RTB) ad selection: Serving auctions and ranking candidate ads within < 50 ms happens
+upstream before an impression or click token is minted.
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+Back-of-the-Envelope Capacity Bounds
+Click aggregation is constrained by peak ingestion spikes, stateful per-window deduplication memory in RocksDB,
+hot-key partition skew, and multi-year raw archive retention.
+RESOURCE DIMENSION DERIVATION PROVISIONED BOUND
+Click Ingestion Rate 1B clicks/day / 86,400 s; ~9x peak burst
+during live broadcasts
+~11,575 avg clicks/s; 100,000 peak clicks/s
+Raw Click Archive
+Growth
+1B clicks/day * 200 B (enriched
+Avro/Parquet record)
+200 GB/day (~73 TB/year uncompressed; ~20 TB/year
+Zstd Parquet)
+Kafka Retention
+Footprint
+200 GB/day * 7 days replay buffer * 3
+replicas
+~4.2 TB NVMe across 12 Kafka brokers (64 partitions)
+Daily Aggregated
+OLAP Rows
+1M ads * 1,440 min/day * 10% active
+minutes
+144M aggregate rows/day (~4.6 GB/day at 32 B/row)
+Stateful Operator
+Dedup RAM / RocksDB
+100,000 peak clicks/s * 90 s active
+open+lateness window * 16 B (click_id +
+overhead)
+~144 MB active dedup working set (~6 MB per task
+across 24 Flink subtasks; fits easily in RAM/RocksDB
+block cache)
+Hot-Ad Peak Single-
+Key Load
+Single championship broadcast ad receiving
+25% of peak traffic
+25,000 clicks/s on one ad_id -> requires K=16 salting
+(~1,560 clicks/s per subtask)
+28.2External API and Data Contracts
+Every click carries a client-generated unique click_id (UUIDv7/ULID), an HMAC-signed impression_token minted when
+the ad was served (preventing forged click floods), and the client occurrence timestamp event_ts .
+High-Availability Click Ingestion Endpoint
+The collector returns 202 Accepted immediately once Kafka acknowledges replication ( acks=all ), confirming durable
+receipt without waiting for window aggregation.
+Multi-day cross-device conversion attribution: Joining clicks against offline store purchases or 30-day app installs
+runs on offline data warehouses rather than sub-minute window operators.
+Advertiser payment settlement and ledger accounting: Generating credit-card charges and double-entry merchant
+receivables belongs to the payment ledger architecture in Chapter 19.
+Ad-hoc arbitrary BI SQL queries over raw logs: Interactive multi-terabyte scans execute over the Parquet/Iceberg
+lakehouse outside the latency-sensitive live OLAP serving tier.
+POST /v1/clicks HTTP/2
+Host: clicks.example
+Content-Type: application/json
+{
+"click_id": "0199f2a8-c110-7b2e-9a41-3f9c01e4b821",
+"ad_id": 7,
+"campaign_id": 402,
+"impression_token": "imp_v1.eyJhZCI6NywiaXAiOi...sig_8f2a",
+"event_ts": "2026-10-14T10:00:07.412Z"
+}
+HTTP/2 202 Accepted
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+Live Campaign Counts and Top-K Query API
+Every bucket declares status: "PROVISIONAL" or "FINAL" alongside the current pipeline watermark_ts . Live dashboards
+plot both grades for low-latency visibility, whereas billing jobs filter strictly on status = "FINAL" .
+Event Log Envelope and Idempotent OLAP Schema
+Inside Kafka, enriched click records follow a compact Avro/Protobuf schema registered in the Schema Registry:
+In the OLAP serving store (ClickHouse or Apache Pinot), window counts are stored as idempotent keyed replacements,
+never blind UPDATE counts SET c = c + delta increments. If a stream processor crashes after publishing a window count
+and replays the last checkpoint interval upon recovery, re-writing the exact computed total under the composite key
+(ad_id, window_start, window_sec) with a monotonic revision overwrites the row cleanly with zero double-counting:
+GET /v1/ads/7/clicks?from=2026-10-14T10:00:00Z&to=2026-10-14T10:03:00Z&window=1m HTTP/2
+Host: clicks.example
+Authorization: Bearer tok_advertiser_402
+HTTP/2 200 OK
+Content-Type: application/json
+{
+"ad_id": 7,
+"window_seconds": 60,
+"watermark_ts": "2026-10-14T10:02:18Z",
+"buckets": [
+{ "window_start": "2026-10-14T10:00:00Z", "count": 412, "unique_users_est": 389, "status": "FINAL" },
+{ "window_start": "2026-10-14T10:01:00Z", "count": 398, "unique_users_est": 374, "status": "PROVISIONAL"
+},
+{ "window_start": "2026-10-14T10:02:00Z", "count": 87, "unique_users_est": 84, "status": "PROVISIONAL"
+}
+]
+}
+GET /v1/campaigns:top?window=1m&at=2026-10-14T10:01:00Z&limit=10 HTTP/2
+Host: clicks.example
+Authorization: Bearer tok_advertiser_402
+{
+"click_id": "0199f2a8-c110-7b2e-9a41-3f9c01e4b821",
+"ad_id": 7,
+"campaign_id": 402,
+"event_ts_ms": 1760436007412,
+"ingest_ts_ms": 1760436007890,
+"client_ip_hash": "a49f12c0e8b1...",
+"user_agent_hash": "7b22d10a91f4...",
+"is_valid_token": true
+}
+CREATE TABLE ad_click_counts (
+ad_id UInt64,
+campaign_id UInt64,
+window_start DateTime,
+window_sec UInt16,
+click_count UInt64,
+unique_users_est UInt64,
+status Enum8('PROVISIONAL' = 1, 'FINAL' = 2),
+revision UInt64,
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+28.3High-Level Architecture:Control Plane vs.Data Plane
+We structure the aggregation platform around a clear split between Control Plane orchestration (schema enforcement,
+topic partitioning, Chandy-Lamport checkpoint coordination, and watermark management) and a dual-path Data Plane
+combining a low-latency streaming speed layer with an immutable raw-archive reconciliation tier (Figure 28-2).
+Figure 28-2. Click Collectors, Partitioned Event
+Log, Stateful Stream Processors, and OLAP Store.
+Browsers & SDKs
+100k+ clicks/s · LB
+POST /v1/clicks
+Control Plane (Stream Orchestration, Checkpoints & Schema)
+Partition rebalancing · Chandy-Lamport barriers · Avro schema registry
+Schema & Broker Ctrl
+Topic partitions · ACLs
+Stream Job Manager
+Checkpoints · Watermarks
+Speed Layer
+Real-time streaming path
+Click Collectors
+Validate · Enrich
+Fast 202 ACK
+Event Log
+Kafka · by ad_id
+3-AZ replication
+Stream Engine
+Dedup + Windows
+RocksDB state
+OLAP Store
+Pinot / ClickHouse
+Live Top-K reads
+Batch & Serving Tier
+Raw archive · Nightly recon
+Raw Click Archive
+Parquet on S3 · 73 TB/yr
+Nightly Batch Reconciler
+Re-aggregates late clicks
+Counts API & Billing
+Dashboards + final bills
+Click beacons
+Schema Checkpoints
+Raw sink (Parquet) Live counts
+1
+2 3 4
+5 6
+Solid wires trace the low-latency streaming aggregation path (steps 1-4, 6); dashed wires mark
+control-plane schemas/checkpoints, raw Parquet archiving (5), and nightly batch reconciliation.
+Partitioning the event log by ad_id colocalizes all clicks for a campaign
+on one stateful stream processor, avoiding costly distributed shuffles.
+Figure 28-2 Control-plane orchestration separated from the real-time streaming aggregation path and immutable raw-archive
+batch reconciliation tier.
+Component Responsibilities and Failure Domains
+COMPONENT PLANE STATE HELD FAILURE IMPACT AND RECOVERY
+Schema and Broker
+Control
+Control Avro/Protobuf schema versions,
+Kafka partition assignments, topic
+ACLs
+Stateless control APIs backed by consensus
+metadata; prevents schema-breaking collector
+deploys from poisoning stream jobs
+Stream Job
+Manager (Flink)
+Control Task graph topology, checkpoint
+barrier coordinator, latest completed
+checkpoint metadata
+Active-passive HA JobManager backed by
+ZooKeeper/Kubernetes leases; restarts failed tasks
+from last completed checkpoint in S3/GCS
+updated_at DateTime64(3)
+)
+ENGINE = ReplacingMergeTree(revision)
+PARTITION BY toYYYYMMDD(window_start)
+ORDER BY (ad_id, window_sec, window_start);
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+COMPONENT PLANE STATE HELD FAILURE IMPACT AND RECOVERY
+Click Collectors
+(x40)
+Data
+(Speed)
+Stateless (HMAC token verification,
+clock-skew clamping, IP hashing,
+Kafka producer batching)
+Edge L7 LB routes around failed collectors
+immediately; zero lost requests
+Kafka Event Log
+(x12)
+Data
+(Speed)
+7-day partitioned raw click log across
+3 AZs (64 partitions)
+Broker failure promotes an in-sync replica in seconds
+with zero committed click loss
+(min.insync.replicas=2)
+Stateful Stream
+Engine (x24)
+Data
+(Speed)
+Per-window counts, click_id dedup
+sets, HLL sketches, watermark
+trackers in local NVMe RocksDB
+Task crash restores incremental RocksDB snapshot +
+Kafka offsets atomically from object storage;
+effectively-once counts preserved
+OLAP Serving Store
+(Pinot / ClickHouse)
+Data
+(Speed)
+Partitioned columnar window counts
+(ReplacingMergeTree / upsert tables)
+Replicated shards absorb single-node failure without
+query downtime; idempotent upserts survive stream
+replay cleanly
+Raw Click Archive &
+Nightly Batch
+Data
+(Batch)
+Immutable Zstd Parquet files on
+S3/GCS (73 TB/year) + Spark/Flink
+batch reconciler
+Stateless batch jobs re-read immutable Parquet
+partitions on failure to produce authoritative FINAL
+billing rows
+End-to-End Click Path Walkthrough
+1. Stateless Edge Ingestion: A visitor clicks an advertisement. The browser or mobile SDK posts POST /v1/clicks to
+a stateless Collector. The Collector verifies the HMAC impression_token , stamps ingest_ts , clamps implausible
+client event_ts values, appends the Avro record to Kafka keyed by ad_id (or salted ad_id#salt for hot
+campaigns), and returns 202 Accepted .
+2. Parallel Archival: An independent Kafka Connect / Sink consumer streams every raw partition continuously into
+immutable hourly Zstd Parquet files in S3/GCS, establishing the permanent replayable source of truth.
+3. Stateful Event-Time Processing: Flink subtasks consume Kafka partitions, check click_id against local RocksDB
+dedup state, drop duplicates and high-velocity bot bursts, assign valid clicks to their 1-minute event-time tumbling
+window, and advance per-partition watermarks.
+4. Provisional Emission and Allowed Lateness: When the global watermark passes a windowʼs end boundary, the
+operator emits an idempotent PROVISIONAL count row to ClickHouse/Pinot. Late clicks arriving within the allowed-
+lateness grace period update RocksDB state and emit updated revisions; extreme stragglers route to a late-event
+side output.
+5. Final Billing Reconciliation: After a configured reconciliation cutoff (for example, T+2 hours or nightly at 02:00
+UTC ), the Batch Reconciler reads the complete raw Parquet partitions (or executes unified Kappa replay using
+identical Flink SQL/DataStream logic over historical storage), incorporates every late straggler and offline fraud
+classifier verdict, and upserts immutable status = 'FINAL' rows for invoicing.
+28.4Event-Time Semantics,Heuristic Watermarks,Windows,and Late-Event
+Handling
+Every click event carries two distinct timestamps: event time ( event_ts , when the visitor actually clicked on their device)
+and processing time ( ingest_ts / processor wall clock, when the server received it). Aggregating by processing time
+answers the wrong business question (“how many beacons reached our servers during minute 10:01 ”) and corrupts
+reporting whenever a mobile carrier lags or a collector experiences a 5-minute pause, producing five empty minutes
+followed by an artificial 6x spike that bills an expired campaign.
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+Defending Against Malicious or Drifted Client Clocks
+Relying blindly on raw device timestamps introduces its own hazard: a smartphone whose local clock is misconfigured to
+1970 or 2031 would inject clicks into decades-old or far-future windows, inflating state or poisoning watermarks.
+Collectors enforce a clock-skew hygiene contract at ingestion:
+Heuristic Watermarks and Idle-Partition Alignment
+Dividing an infinite stream into finite tumbling windows ( [12:00, 12:01) , [12:01, 12:02) ), sliding windows (5-minute
+span sliding every 1 minute for live Top-K trends), or session windows (grouping bursts per user separated by an
+inactivity gap) requires deciding when a window has received enough out-of-order events to close.
+A heuristic watermark W(t) expresses the stream engineʼs estimate of event-time completeness: "the processor
+assumes no further non-late events with event_ts < W(t) will arrive." Under a bounded-out-of-orderness
+generator with lag allowance L (for example, L = 10 s ), each partition tracks:
+When a downstream operator reads from P parallel upstream partitions, its combined watermark must equal
+min(partition_watermark_1, ..., partition_watermark_P) so a fast partition does not prematurely close windows for a
+slightly lagging partition. A subtle production pitfall arises when one partition receives zero clicks for several minutes (for
+example, a quiet geographic shard at 03:00 local time): its max_event_ts freezes, pinning min(...) and halting every
+window across the entire cluster. Production Flink deployments eliminate this stall by configuring an idle-source timeout
+( withIdleness(Duration.ofSeconds(15)) ), temporarily excluding quiet partitions from the minimum calculation until traffic
+resumes.
+Advance through Interactive Trace 28.A to observe out-of-order arrivals, duplicate suppression, watermark window
+closure, and a one-minute late straggler on a 10 -second tumbling window with 5 -second watermark lag.
+Compute skew = client_send_ts - ingest_ts whenever the SDK reports its local transmission time alongside
+event_ts , correcting systematic device clock offsets via adjusted_event_ts = event_ts - skew .
+Clamp future timestamps ( adjusted_event_ts > ingest_ts + 5 s ) down to ingest_ts , and flag or route clicks older
+than 7 days directly to an audit dead-letter archive so a corrupt device cannot stall watermark math.
+partition_watermark = max_event_ts_observed_in_partition - L
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+Windows, late clicks and a watermark
+Step 1 of 6.
+CLICK THAT ARRIVES
+clicks that happened at 1, 3, 4, 6, 8 and 9 s
+WATERMARK: NEWEST EVENT TIME MINUS 5 S
+4 s
+OPEN WINDOWS
+0-10 s: 6
+FINISHED WINDOWS
+none
+Clicks are counted in windows of 10 seconds, by the time
+at which they happened. 6 clicks of the ﬁrst window have
+arrived. The watermark is the newest event time, 9, minus
+5: the counter still expects clicks from after 4 s.
+Figure 28.1 Clicks arrive late, out of order and twice, and a watermark decides when each window is finished. Use Next and Back
+to move through the 6 steps.
+Allowed Lateness and Late-Event Side Outputs
+Choosing the watermark lag L exposes an unavoidable latency-completeness trade-off: larger L captures more out-of-
+order mobile clicks before initial emission but delays dashboards by L seconds. Following the Google Dataflow / Apache
+Beam window lifecycle model, we decouple fast provisional emission from state retention using a three-stage policy
+(Figure 28-3).
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+Figure 28-3. Event-Time Watermarks, Allowed
+Lateness Windows, and Late-Event Side Outputs.
+Event-Time Window [12 00, 12 01) with Watermark W(t) = max_event_ts - 10 s
+Clicks arrive out of order due to mobile offline queues; watermarks bound how long a window waits
+12:00:00
+Window Open
+12:01:00
+Window Close
+12:01:20
+Lateness End (+20s)
+12:01:35
+Purged
+On-Time (ev 12:00:12..58)
+Late Click (ev 12:00:55)
+Straggler (ev 12:00:40)
+Included in initial emit
+Updates window + retract
+Window State Lifecycle and Late-Event Routing Policy
+Separates fast provisional results from bounded in-memory corrections and unbounded archive recovery
+1. Watermark Trigger
+W(t) >= 12:01:00
+Emit initial count to OLAP
+2. Allowed Lateness
+12:01 < W <= 12:01:20
+Retain RocksDB · Upsert
+3. Side Output & Purge
+W(t) > 12:01:20
+Free RAM · Route to batch
+1 2
+Watermarks formalize the latency-completeness trade-off: a longer watermark lag captures
+more out-of-order mobile clicks before emitting, at the cost of higher dashboard delay.
+Allowed lateness keeps window state in RocksDB for a bounded grace period to emit incremental
+retractions (step 1), after which stragglers route to a side output for batch reconciliation (step 2).
+Figure 28-3 Three-stage event-time window lifecycle separating fast watermark triggers, bounded allowed-lateness upserts, and
+late-event side outputs.
+1. Watermark Trigger ( W(t) >= 12:01:00 ): As soon as W(t) crosses the window end ( 12:01:00 ), the operator
+emits the initial PROVISIONAL count ( revision = 1 ) to ClickHouse/Pinot, keeping dashboard latency under 15 to
+30 s .
+2. Allowed Lateness Window ( 12:01:00 < W(t) <= 12:01:20 ): Rather than purging RocksDB state immediately at
+12:01:00 , the operator retains the window counter and click_id dedup set for a bounded grace period (for
+example, +20 s in Figure 28-3, or +5 min for mobile-heavy ad networks). Each late click arriving inside this grace
+window updates the state and emits a higher-revision idempotent upsert ( revision = 2, 3, ... ) that refines the
+live OLAP count cleanly.
+3. State Purge and Late-Event Side Output ( W(t) > 12:01:20 ): Once the watermark exceeds window_end +
+allowed_lateness , the operator purges both the window counter and its click_id dedup set from RocksDB so
+state memory stays strictly bounded ( ~144 MB total). Any extreme straggler arriving hours later routes cleanly into
+a dedicated Late-Event Side Output stream, alerting operators if late-event volume spikes and ensuring the
+nightly FINAL reconciliation job captures every billable click.
+28.5Chandy-Lamport Asynchronous Barrier Snapshots,Hot-Ad Salting,and
+Click-Fraud Deduplication
+Three internal stream-processing mechanisms separate an academic prototype from a production billion-click billing
+pipeline: fault-tolerant checkpointing, skew elimination, and multi-tier deduplication.
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+Exactly-Once Stateful Recovery via Asynchronous Barrier Snapshots
+A stateful stream operator holds three tightly coupled pieces of state in memory and local NVMe RocksDB: its current
+Kafka partition offsets, open window partial counts, and seen click_id sets. If the processor persists Kafka offsets
+independently from its RocksDB state and crashes between the two writes, recovery either drops uncheckpointed clicks
+(underbilling) or replays already-counted clicks into stale counters (overbilling).
+Apache Flink solves distributed stateful recovery without halting stream throughput using Asynchronous Barrier
+Snapshots (ABS) (Carbone et al., 2015), a streaming adaptation of the classical Chandy-Lamport distributed snapshot
+algorithm (1985):
+1. Barrier Injection: Every 30 to 60 seconds , the JobManager instructs every Kafka source subtask to record its
+current partition offset and inject an in-band checkpoint barrier ( barrier_id = k ) directly into the event stream
+alongside regular click records.
+2. Barrier Alignment: When a downstream stateful operator receives barrier_id = k on input channel A , it pauses
+processing further records from channel A (buffering them briefly) while continuing to drain channel B until
+barrier_id = k arrives on all input channels. This alignment defines an exact consistent cut across the entire
+distributed dataflow graph: every event before barrier_id = k is reflected in state, and every event after
+barrier_id = k belongs to checkpoint k + 1 . (Under heavy backpressure, Flink can switch to unaligned
+checkpoints that snapshot in-flight channel buffers immediately to keep checkpoint duration bounded.)
+3. Asynchronous Incremental RocksDB Upload: Once aligned, the operator takes an instantaneous copy-on-write
+RocksDB checkpoint (hard-linking immutable local SSTable files in milliseconds), resumes processing clicks
+immediately, and uploads only newly generated SSTable deltas asynchronously to S3/GCS.
+4. End-to-End Effectively-Once Guarantee: When all operators acknowledge barrier_id = k , the JobManager
+commits checkpoint k atomically. On crash, every subtask restores its exact RocksDB state and rewinds its Kafka
+consumer to the exact paired offsets from checkpoint k . Any window already emitted between checkpoint k and
+the crash is recomputed identically and written to ClickHouse/Pinot via idempotent keyed upsert
+( ReplacingMergeTree ), achieving end-to-end effectively-once aggregation.
+Hot-Ad Salting, Two-Stage Pre-Aggregation, and HyperLogLog
+Partitioning Kafka and Flink strictly by hash(ad_id) breaks down during major live events (a championship broadcast or
+flash sale), where one flagship advertisement can generate 25% of total platform clicks ( 25,000+ clicks/s). That single
+ad_id maps to one Flink subtask, saturating its CPU, blowing up backpressure, and freezing the global watermark while
+the other 23 subtasks sit largely idle.
+Because addition is associative and commutative, we eliminate hot-ad skew with Two-Stage Salted Pre-Aggregation:
+Note a critical mathematical caveat when computing distinct clicking users ( unique_users_est ): unlike total click sums,
+exact unique counts cannot be added across salted partitions because the same user may land in both salt=3 and
+salt=11 . Instead, each Stage-1 subtask populates a compact HyperLogLog (HLL ) probabilistic sketch ( 12 KB per
+window for < 1% standard error), and Stage 2 merges the 16 HLL byte arrays associatively via element-wise
+max(reg_a[i], reg_b[i]) to produce an accurate global distinct-user estimate in constant memory.
+Click-Fraud Filtering and Multi-Tier Deduplication
+Ad-click pipelines are constant targets for automated click-fraud botnets attempting to drain competitorsʼ daily budgets.
+We defend accuracy across three layers:
+Stage 1 (Salted Local Pre-Aggregation): For normal ads, events hash by ad_id . For hot ads (detected dynamically
+via a lightweight Count-Min Sketch or campaign tier flag), the upstream partitioner appends a deterministic or random
+salt (ad_id, salt) where salt in 0..15 ( K = 16 ). Sixteen parallel Stage-1 subtasks each process ~1,560 clicks/s
+and emit only one compact partial sum per window ( 16 messages/minute total).
+Stage 2 (Global Window Rollup): A downstream operator strips the salt, re-keys strictly by (ad_id, window_start) ,
+and sums the 16 partial aggregates into the exact global count in microseconds.
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+1. Cryptographic Impression Tokens: Every ad render mints a short-lived HMAC-signed impression_token
+encoding (impression_id, ad_id, expiry_ts, publisher_id) . Stateless collectors reject forged beacons lacking a
+valid signature or expired beyond 30 minutes before they ever enter Kafka.
+2. Window-Bounded click_id Deduplication: Stateful operators store seen click_id keys inside RocksDB scoped
+to each window and automatically purge them when the watermark passes window_end + allowed_lateness ,
+preventing unbounded dedup-table memory growth. For multi-datacenter active-active billing pipelines (such as
+Google Photon), cross-DC deduplication writes processed click_id records to a Paxos -replicated global key-
+value store to guarantee at-most-once billing even during full datacenter failovers.
+3. Streaming Velocity and Offline Fraud Classification: A lightweight Flink velocity filter flags abnormal click bursts
+( > 20 clicks/minute from one (client_ip_hash, user_agent_hash) fingerprint) into a suspected_fraud side output
+so live budgets pause safely, while heavier graph-based bot detectors run offline before finalizing FINAL nightly
+billing invoices.
+28.6Failure Modes,SLIs,and Production Systems
+Failure and Recovery Matrix
+FAILURE SCENARIO BLAST RADIUS AUTOMATED RECOVERY AND PRESERVED INVARIANT
+Flink TaskManager Host
+Crash
+1/24 of partitions pause
+5 to 15 s
+JobManager restarts affected tasks from latest incremental RocksDB
+checkpoint + paired Kafka offsets; idempotent OLAP upserts yield zero
+double-counting
+Idle Kafka Partition Stalls
+Watermark
+Global provisional
+window emissions stall
+Source idleness timeout (15 s) temporarily excludes quiet partitions
+from min(partition_watermarks), resuming window closure
+immediately
+Mobile Device Offline for 2
+Hours
+Single delayed click
+batch
+Watermark already purged the window; late clicks route cleanly to the
+Late-Event Side Output and are folded into FINAL billing counts by the
+nightly reconciler
+Client Retry / Broker
+Redelivery Storm
+Duplicate click beacons Window-scoped RocksDB click_id dedup set drops duplicates inside
+open/lateness windows; batch reconciler deduplicates globally by
+click_id
+Viral Broadcast Ad
+Overwhelms One Subtask
+Single hot ad_id partition Two-stage salted pre-aggregation (K=16) spreads Stage-1 load evenly
+across subtasks while preserving exact Stage-2 totals
+Buggy Aggregation Code
+Deployed for 48 Hours
+Corrupted
+provisional/final counts
+Engineers deploy patched logic and reprocess the immutable S3/GCS
+raw Parquet archive (or 7-day Kafka log), overwriting affected keys in
+OLAP via higher revision
+OLAP Serving Store
+Outage
+Live dashboards
+degraded
+Stateless Collectors continue returning 202 Accepted into Kafka
+uninterrupted; Flink checkpoints buffer safely and drain backlog once
+OLAP recovers
+Streaming Observability: SLIs and SLOs
+1. Collector Ingestion Success Rate: Percentage of valid POST /v1/clicks requests durably committed to Kafka
+with 202 Accepted . SLO: >= 99.99% ( SEV-1 page if < 99.95% over 2 minutes ).
+2. End-to-End Provisional Freshness Lag: olap_emit_ts - window_end_ts measured per minute across all
+partitions. SLO: p99 <= 30 s .
+3. Watermark Lag and Partition Skew: current_wall_clock - global_watermark and max(partition_wm) -
+min(partition_wm) . Rising skew immediately exposes a stuck partition, hot ad key, or broken idle-source
+configuration.
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+4. Provisional-to-Final Billing Drift: Daily automated audit comparing SUM(PROVISIONAL) against SUM(FINAL) per
+campaign. SLO: < 1.0% drift; sudden drift spikes signal excessive mobile lateness, bot waves, or miscalibrated
+watermark lag L .
+5. Checkpoint Duration and Alignment Buffer Size: Alert if asynchronous RocksDB snapshot completion
+approaches 50% of the checkpoint interval ( > 30 s ), preventing cascading backpressure before recovery time
+degrades.
+How Production Systems Implement Click Aggregation
+PRODUCTION
+SYSTEM CORE ARCHITECTURE ARCHITECTURAL DISTINCTION
+Apache Flink Distributed stateful dataflow with
+Chandy-Lamport Asynchronous Barrier
+Snapshots + incremental RocksDB
+state
+Industry standard for unified event-time stream and batch
+processing (Kappa architecture) with native watermarks, allowed
+lateness, and side outputs
+Google MillWheel &
+Dataflow
+Per-key persistent state, low-
+watermark propagation, programmable
+Triggers + Accumulation modes
+Formalized the Dataflow Model separating what is computed
+(transformations), where in event time (windows), when in
+processing time (watermarks/triggers), and how refinements
+relate (retract/accumulate)
+Google Photon Multi-datacenter active-active
+streaming click-impression join backed
+by Paxos -replicated IdRegistry
+Guarantees at-most-once and eventually-exactly-once ad billing
+across entire datacenter outages without stalling live processing
+Meta Scuba /
+Apache Pinot /
+ClickHouse
+Real-time distributed columnar OLAP
+ingesting streaming upserts with sub-
+second Top-K aggregation
+Decouples high-cardinality interactive advertiser dashboard
+queries from stateful stream aggregation workloads
+28.7Simulation Verification
+Running code/clicksim feeds an identical stream of out-of-order, duplicated, and late-arriving ad clicks through both a
+processing-time (arrival-time) counter and an event-time watermarked counter ( 10 s tumbling windows, 5 s watermark
+lag allowance) and compares both against ground truth.
+Inspect every metric confirmed by the simulation output:
+$ cargo run --release -p clicksim
+what happened: 0-10 s: 8, 10-20 s: 4, 20-30 s: 1
+counted by arrival time: 0-10 s: 7, 10-20 s: 5, 20-30 s: 1, 60-70 s: 1
+counted by event time: 0-10 s: 7, 10-20 s: 4
+still open: 20-30 s: 1
+clicks received twice: 1, clicks too late for their window: 1
+Processing-Time Distortion: Counting by arrival time misattributes delayed clicks across buckets ( 10-20 s inflated
+to 5 instead of 4 ), fabricates a phantom 60-70 s: 1 bucket for a click that occurred in 0-10 s , and only lands on 7
+for 0-10 s accidentally because a duplicate click partially cancels out two delayed arrivals.
+Event-Time Watermark Accuracy: Counting by event time with deduplication drops the 1 duplicate click cleanly,
+attributes the 7 s delayed click correctly to 0-10 s , produces exact 10-20 s: 4 , keeps 20-30 s: 1 open pending
+watermark advancement, and explicitly flags the 1 extreme straggler ( clicks too late for their window: 1 ) so
+downstream late-event side outputs and nightly batch reconciliation restore the exact 0-10 s total of 8 .
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+Run the streaming click aggregation simulation. Execute cargo run --release -p clicksim in code/ to observe
+processing-time distortion versus event-time watermarked windows, duplicate suppression ( 1 duplicate dropped),
+open-window buffering ( 20-30 s: 1 ), and late-straggler detection ( 1 late click).
+End-to-End Request Lifecycle and Hop-by-Hop Latency Budget
+An ad click flows from edge capture through partitioned durable logs, stateful event-time windowing, and columnar OLAP
+ingestion for sub-second advertiser queries.
+HOP COMPONENT OPERATION P50 P99
+1 Edge Collector (PoP ) Validate click signature, emit HTTP 302 redirect, enqueue event
+asynchronously
+4 ms 18 ms
+2 Ingestion Log (Kafka) Append partitioned click batch (acks=all) keyed by salted ad_id 6 ms 28 ms
+3 Stream Processor
+(Flink)
+Deduplicate click_id, update local RocksDB event-time window, advance
+watermark
+12
+ms
+65 ms
+4 Checkpoint
+Coordinator
+Chandy-Lamport asynchronous barrier alignment and incremental RocksDB
+snapshot to object store
+90
+ms
+450
+ms
+5 Columnar OLAP
+Store
+Upsert materialized 1-minute window aggregates and serve top-K dashboard
+queries
+35
+ms
+180
+ms
+Production Case Studies and Open-Source Comparisons
+Apache Flink pairs heuristic event-time watermarks with incremental RocksDB local state and Chandy-Lamport
+Asynchronous Barrier Snapshots (ABS), delivering exact windowing and exactly-once sink semantics across millions of
+events per second without pausing live ingestion. ClickHouse complements stateful stream aggregators with MergeTree
+columnar storage and vectorized SIMD execution, ingesting compacted per-minute rollups to answer interactive multi-
+dimensional advertiser queries in milliseconds. Meta Scuba takes an in-memory distributed columnar approach with
+aggressive time-based data expiration, trading long-term historical retention for sub-second ad-hoc drilldowns across
+high-cardinality operational and click-telemetry dimensions.
+KEY IDEA
+Event-time windowing guided by monotonic heuristic watermarks decouples billing accuracy from network jitter and
+mobile offline delays. Pairing a bounded allowed-lateness grace period with a late-event side output keeps live
+dashboards fast while guaranteeing exact financial reconciliation.
+EXPERIMENT
+Run cargo run --release -p clicksim and compare the counted by arrival time row against counted by event
+time . Observe how arrival-time bucketing fabricates a phantom 60-70 s bucket and distorts 10-20 s , whereas
+event-time watermarking deduplicates the retry and isolates the single extreme straggler cleanly.
+COMMON PITFALL
+Keying a stateful stream aggregation directly by raw ad_id allows a single viral campaign to saturate one partition
+worker while sibling subtasks sit idle. Two-stage salted pre-aggregation spreads hot-key load across K parallel
+subtasks before folding compact partial sums.
+
+Distributed Systems from the Ground Up Chapter 28. Ad Click Aggregation Pipeline
+28.8Terminology and References
+Engineering Glossary
+TERM DEFINITION
+Event Time vs. Processing
+Time
+Event time is the instant an action occurred on the origin device; processing time is the wall-clock
+instant the server ingested or processed that event.
+Tumbling / Sliding /
+Session Window
+Finite event-time groupings: non-overlapping fixed intervals (tumbling), overlapping fixed-span
+intervals advancing by a shorter slide (sliding), and inactivity-delimited user bursts (session).
+Heuristic Watermark Monotonic progress timestamp W(t) estimating the event-time boundary before which the stream
+engine expects all non-late events to have arrived.
+Allowed Lateness & Side
+Output
+Bounded post-watermark grace period retaining window state for incremental updates, after which
+extreme stragglers route to a separate side-output stream for batch reconciliation.
+Asynchronous Barrier
+Snapshot (ABS)
+Flinkʼs Chandy-Lamport adaptation that aligns in-band stream barriers across input channels and
+snapshots RocksDB state plus Kafka offsets asynchronously without pausing ingestion.
+Two-Stage Salted Pre-
+Aggregation
+Spreading a hot key across K salted subtasks in Stage 1 to compute partial window sums, then folding
+only K compact summaries in Stage 2 to eliminate skew.
+HyperLogLog (HLL ) Probabilistic cardinality sketch estimating distinct counts within < 1% error using ~12 KB of
+associatively mergeable memory per window.
+Lambda vs. Kappa
+Architecture
+Lambda pairs a real-time speed layer with a separate nightly batch layer; Kappa uses one unified
+streaming codebase capable of replaying an immutable historical log to recompute results.
+References
+T. Akidau, R. Bradshaw, C. Chambers, S. Chernyak, R. J. Fernandez-Moctezuma, R. Lax, S. McVeety, D. Mills, F. Perry,
+E. Schmidt, and S. Whittle, “The Dataflow Model: A Practical Approach to Balancing Correctness, Latency, and Cost in
+Massive-Scale, Unbounded, Out-of-Order Data Processing”, PVLDB, 2015.
+T. Akidau, A. Balikov, K. Bekiroglu, S. Chernyak, J. Haberman, R. Lax, S. McVeety, D. Mills, P. Nordstrom, and S.
+Whittle, “MillWheel: Fault-Tolerant Stream Processing at Internet Scale”, PVLDB, 2013.
+R. Ananthanarayanan, V. Basker, S. Das, A. Gupta, H. Jiang, T. Qiu, A. Reznichenko, D. Ryabkov, M. Singh, and S.
+Venkataraman, “Photon: Fault-Tolerant and Scalable Joining of Continuous Data Streams”, ACM SIGMOD, 2013.
+P. Carbone, G. Fora, S. Ewen, S. Haridi, and K. Tzoumas, “Lightweight Asynchronous Snapshots for Distributed
+Dataflows”, arXiv:1506.08603, 2015.
+K. M. Chandy and L. Lamport, “Distributed Snapshots: Determining Global States of Distributed Systems”, ACM
+Transactions on Computer Systems (TOCS), 1985.
+J. Kreps, “Questioning the Lambda Architecture”, OʼReilly Radar, 2014.
+P. Flajolet, E. Fusy, O. Gandouet, and F. Meunier, “HyperLogLog: The Analysis of a Near-Optimal Cardinality Estimation
+Algorithm”, AofA, 2007.
+L. Abraham, J. Allen, O. Barykin, V. Borkar, B. Chopra, C. Gerea, D. Merl, J. Metzler, D. Reiss, S. Subramanian, J. L.
+Wiener, and O. Zed, “Scuba: Diving into Data at Facebook”, PVLDB, 2013.
+
+Glossary of Distributed Systems Terms
+Every distributed systems abbreviation and architectural term across the book links directly to its definition below. Each
+entry states the physical or consistency constraint that motivates the mechanism, its role in production infrastructure,
+and (where applicable) a concise Rust snippet illustrating the pattern.
+2PC : Two-Phase Commit
+Atomic commitment protocol across distributed participants split into a prepare phase (every participant durably logs
+intent and votes) and a commit phase (coordinator finalizes once all votes succeed). Blocking occurs if the coordinator
+crashes after participants have voted YES , holding locks until recovery.
+ABR : Adaptive Bitrate Streaming
+Client-driven video delivery technique that dynamically switches between encoded bitrate renditions on segment
+boundaries based on measured throughput and playback buffer occupancy, preventing rebuffering stalls under variable
+wireless bandwidth.
+ACID : Atomicity, Consistency, Isolation, Durability
+Transactional guarantee set for database systems: all-or-nothing execution (atomicity), invariant preservation
+(consistency), concurrency control equivalent to a serial schedule (isolation), and survival across crashes via non-volatile
+storage (durability).
+Anycast : BGP Anycast Routing
+Network addressing scheme advertising the same IP prefix from multiple globally distributed Points of Presence via BGP
+so internet routers direct each client packet to the topologically nearest healthy edge location.
+APNs : Apple Push Notification Service
+Persistent HTTP/2 push gateway operated by Apple that multiplexes wake-up notifications over a single battery-efficient
+TCP connection to iOS and macOS devices when background applications are suspended.
+AZ : Availability Zone
+Physically isolated datacenter facility within a cloud region equipped with independent power, cooling, and network
+uplinks, typically separated by 0.5 to 2 ms RTT to support synchronous quorum replication across failure domains.
+Backpressure : End-to-End Flow Control
+Feedback mechanism allowing a slower downstream consumer to throttle an upstream producer via bounded queues,
+TCP receive-window shrinkage, or HTTP/2 stream credits so memory stays bounded under overload.
+enum Vote { Prepared, Abort }
+enum Decision { Commit, Abort }
+
+Distributed Systems from the Ground Up Chapter Glossary of Distributed Systems Terms
+BASE : Availability-First Soft-State Eventual Consistency
+Availability-first consistency model ( Basically Available, Soft State, Eventual Consistency ) contrasting with ACID:
+systems continue serving reads and writes during partitions, tolerate transient state divergence, and converge
+asynchronously once communication heals.
+BDP : Bandwidth-Delay Product
+Product of link bandwidth and round-trip latency ( B * RTT ), quantifying the bytes that must remain in flight to saturate a
+network path. Socket buffers smaller than the BDP starve throughput even on uncongested links.
+BGP : Border Gateway Protocol
+Inter-domain path-vector routing protocol exchanging IP prefix reachability across Autonomous Systems on the public
+internet, underpinning global traffic engineering and Anycast edge failover.
+Bloom Filter : Probabilistic Set Membership Structure
+Compact bit-array structure using k independent hash functions ( ~10 bits per element for 1%false positives) with zero
+false negatives. Storage engines and crawlers query Bloom filters in RAM to avoid expensive disk seeks for absent keys.
+Bulkhead : Fault-Isolation Partitioning
+Resilience pattern that isolates thread pools, connection pools, or memory quotas per tenant or downstream dependency
+so a slow or failing subsystem cannot exhaust shared resources for unrelated requests.
+CAP : Consistency, Availability, Partition Tolerance
+Theorem proving that during a network partition, a distributed data store must choose between linearizable consistency
+(rejecting writes on the minority side) and full availability (serving potentially stale or divergent state).
+CAS : Compare-And-Swap
+Atomic read-modify-write primitive that updates a memory word or database row if and only if its current value matches
+an expected version, forming the foundation of lock-free structures and optimistic concurrency control.
+// Bounded channel exerts backpressure when full
+let (tx, rx) = tokio::sync::mpsc::channel::<Event>(1024);
+tx.send(event).await?;
+// 10 Gbps link with 20 ms RTT requires 25 MiB in flight
+let bdp_bytes: u64 = (10_000_000_000 / 8) * 20 / 1_000;
+fn might_contain(bits: &[u64], hashes: &[u64]) -> bool {
+hashes.iter().all(|&h| {
+let idx = (h as usize) % (bits.len() * 64);
+(bits[idx / 64] & (1u64 << (idx % 64))) != 0
+})
+}
+state.compare_exchange_weak(
+expected,
+next,
+Ordering::AcqRel,
+
+Distributed Systems from the Ground Up Chapter Glossary of Distributed Systems Terms
+CDC : Change Data Capture / Content-Defined Chunking
+In databases, CDC streams committed row mutations from the write-ahead log into downstream queues or caches
+without dual-write races. In file synchronization, content-defined chunking uses a rolling hash to anchor variable-size
+block boundaries on content patterns so insertions preserve downstream chunk hashes.
+CDE : Cardholder Data Environment
+Network-segmented infrastructure scope storing, processing, or transmitting raw payment card numbers under PCI-DSS,
+minimized by replacing Primary Account Numbers with opaque vault tokens at the edge.
+CDN : Content Delivery Network
+Globally distributed hierarchy of edge caching proxies that terminate TLS near end users and serve static assets, media
+segments, and cacheable API responses without traversing backhaul links to the origin datacenter.
+Circuit Breaker : Fail-Fast Overload Protection
+State machine ( Closed -> Open -> Half-Open ) wrapping remote RPC calls that trips open when downstream error rates
+or timeouts breach a threshold, rejecting traffic immediately to prevent cascading thread exhaustion and allow recovery.
+Consistent Hashing : Minimal-Movement Key Partitioning
+Ring-based partitioning scheme mapping both keys and server virtual nodes onto a circular hash space so adding or
+removing a storage node relocates only 1/N of keys rather than rehashing the entire dataset.
+CRDT : Conflict-Free Replicated Data Type
+Data structure whose state merges or operations are mathematically associative, commutative, and idempotent,
+guaranteeing strong eventual consistency across replicas without a central locking coordinator.
+DASH : Dynamic Adaptive Streaming over HTTP
+Open ISO standard for adaptive bitrate media delivery using XML Media Presentation Description (MPD) manifests and
+chunked HTTP byte-range or segment requests compatible with standard CDN caches.
+DNS : Domain Name System
+Hierarchical distributed directory translating human-readable hostnames into IPv4/IPv6 addresses and service records,
+also leveraged for geographic traffic steering and coarse load balancing with TTL-governed caching.
+ECMP : Equal-Cost Multi-Path Routing
+Stateless L3/L4 router hashing over the packet 5-tuple (source/destination IP, ports, protocol) that spreads flows evenly
+across multiple equal-cost next-hop load balancers without per-connection router state.
+Ordering::Acquire,
+)
+
+Distributed Systems from the Ground Up Chapter Glossary of Distributed Systems Terms
+Epoch : Monotonic Generation Counter
+Strictly increasing logical version number incremented on leadership changes, membership reconfigurations, or garbage-
+collection barriers to order concurrent events and fence stale nodes.
+Erasure Coding : Parity-Based Storage Redundancy
+Reed-Solomon encoding that splits an object into k data shards and m parity shards so any k of k + m shards
+reconstruct the original data, achieving higher durability than 3-way replication at roughly 1.3x to 1.5x storage
+overhead.
+Eventual Consistency : Asynchronous Convergence Model
+Weak consistency guarantee ensuring that if no new updates arrive for a given key, all replicas eventually converge to the
+identical value, trading immediate read freshness for low latency and partition availability.
+FCM : Firebase Cloud Messaging
+Cross-platform push notification gateway operated by Google that maintains persistent multiplexed connections to
+Android and web clients for low-power asynchronous message delivery.
+Fencing Token : Monotonic Lease Authority Guard
+Strictly increasing integer issued by a lock service or consensus leader on every lease acquisition; storage servers reject
+any write carrying a token lower than the highest token already observed, preventing zombie leaders from corrupting
+state after GC pauses.
+FIX : Financial Information eXchange Protocol
+Standardized session and application messaging protocol used by institutional trading firms and brokerages to submit
+orders and receive execution reports, often paired with binary SBE payloads on low-latency venues.
+FST : Finite State Transducer
+Immutable directed acyclic automaton that shares both common prefixes and common suffixes across sorted keys while
+attaching numeric weights or output offsets, powering compact off-heap autocomplete and search indexes.
+GCRA : Generic Cell Rate Algorithm
+Single-variable leaky-bucket rate limiter tracking a Theoretical Arrival Time ( TAT ) per key, enforcing exact smooth pacing
+and burst allowance using one atomic 64-bit timestamp instead of per-request lists.
+fn write_guarded(store: &mut Store, token: u64, key: &str, val: &[u8]) -> Result<(), Error> {
+if token < store.max_seen_token {
+return Err(Error::StaleFencingToken);
+}
+store.max_seen_token = token;
+store.put(key, val)
+}
+fn allow_gcra(tat_ns: &mut u64, now_ns: u64, emission_ns: u64, burst_ns: u64) -> bool {
+let allow_at = tat_ns.saturating_sub(burst_ns);
+if now_ns < allow_at {
+return false;
+
+Distributed Systems from the Ground Up Chapter Glossary of Distributed Systems Terms
+Group Commit : Amortized Write-Ahead Log Flushing
+Storage optimization that batches concurrent transactions arriving during an active fsync into a single sequential WAL
+flush, multiplying write throughput while preserving strict durability for every acknowledged request.
+gRPC : High-Performance Remote Procedure Call Framework
+RPC framework layered over HTTP/2 and Protocol Buffers supporting multiplexed bidirectional streaming, deadline
+propagation, typed code generation, and pluggable client-side load balancing.
+H3 : Hexagonal Hierarchical Spatial Index
+Geospatial indexing system developed by Uber that partitions the globe into hierarchical hexagonal cells, offering uniform
+neighbor distances (unlike rectangular grids) for low-latency nearby-driver and spatial proximity queries.
+Hedged Request : Tail-Latency Duplicate Dispatch
+Technique that dispatches a secondary read request to another replica if the primary request exceeds a short delay
+threshold (such as the P95 latency), cancelling the slower response to cut P99 tail latency with modest extra load.
+HLC : Hybrid Logical Clock
+Timestamp combining physical wall-clock time ( pt ) with a logical counter ( lc ) so events stay closely bounded to
+NTP/PTP physical time while strictly capturing causal happens-before ordering across distributed nodes.
+HLL : HyperLogLog Cardinality Sketch
+Probabilistic register array estimating distinct element counts within < 1% standard error using roughly 12 KiB of
+associatively mergeable memory, widely used for unique-visitor and ad-click counting.
+HLS : HTTP Live Streaming
+Apple-originated adaptive media protocol dividing audio/video streams into short immutable segments ( .ts or .m4s )
+referenced by .m3u8 playlists served over standard HTTP CDNs.
+HSM : Hardware Security Module
+Tamper-resistant physical cryptographic appliance that generates, stores, and applies encryption and signing keys inside
+dedicated silicon so raw key material never enters host RAM.
+HTTP/2 : Multiplexed Binary HTTP Protocol
+Binary framing revision of HTTP supporting concurrent multiplexed streams over a single TCP connection, HPACK header
+compression, and stream prioritization, though still subject to TCP-level head-of-line blocking on packet loss.
+}
+*tat_ns = (*tat_ns).max(now_ns) + emission_ns;
+true
+}
+
+Distributed Systems from the Ground Up Chapter Glossary of Distributed Systems Terms
+HTTP/3 : QUIC-Based HTTP Protocol
+Latest HTTP specification running over UDP-based QUIC so independent logical streams recover from packet loss
+without stalling sibling streams, while integrating TLS 1.3 into a 1-RTT or 0-RTT handshake.
+Idempotency : Safe Retry Invariance
+Property guaranteeing that applying the same operation multiple times produces the identical system state as applying it
+once, enforced in distributed APIs via client-generated idempotency keys persisted atomically with the business
+mutation.
+IOPS : Input/Output Operations Per Second
+Storage device throughput metric counting discrete random read or write operations completed per second,
+distinguishing random-access NVMe SSD capacity from sequential bandwidth limits.
+ITCH : Market Data Dissemination Protocol
+Ultra-low-latency binary multicast feed protocol (pioneered by NASDAQ) broadcasting every order addition, modification,
+cancellation, and trade tick so subscribers can reconstruct an exact limit order book locally.
+JSON : JavaScript Object Notation
+Human-readable UTF-8 text interchange format standard for public REST APIs, trading higher CPU parsing cost and wire
+verbosity for universal debuggability compared to binary schemas like Protobuf.
+KRaft : Kafka Raft Metadata Mode
+Native Raft -based metadata consensus quorum built directly into Apache Kafka, replacing external ZooKeeper clusters
+so partition leadership elections and metadata recovery scale to millions of partitions.
+L4 : Layer-4 Transport Load Balancer
+High-throughput packet-level load balancer routing TCP/UDP flows using IP addresses and ports without terminating
+TLS or inspecting HTTP payloads, often paired with Direct Server Return (DSR).
+L7 : Layer-7 Application Load Balancer
+Reverse proxy terminating TLS and parsing HTTP/gRPC headers to perform path-based routing, prefix sharding,
+authentication, rate limiting, and connection pooling toward backend services.
+LFU : Least Frequently Used Eviction Policy
+Cache eviction strategy discarding items with the lowest historical access count (often decayed via TinyLFU sketches) to
+protect hot working sets from one-time scan pollution.
+Linearizability : Strong Single-Copy Consistency
+Strongest single-object consistency model requiring every operation to appear to take effect atomically at a single point
+in real time between its invocation and response, matching the illusion of one sequential machine.
+
+Distributed Systems from the Ground Up Chapter Glossary of Distributed Systems Terms
+LRU : Least Recently Used Eviction Policy
+Cache eviction algorithm combining a hash map with a doubly linked list to evict the entry untouched for the longest
+interval in O(1) time, well suited to workloads with strong temporal locality.
+LSM : Log-Structured Merge-Tree
+Write-optimized storage engine converting random mutations into sequential appends across an in-memory MemTable, a
+durable WAL, and immutable sorted disk levels (SSTables) merged asynchronously via background compaction.
+Merkle Tree : Hierarchical Cryptographic Hash Tree
+Binary or n-ary tree in which each leaf hashes a data block or key range and each internal node hashes its childrenʼs
+digests, allowing two replicas to pinpoint divergent ranges in O(log N) network round trips.
+mTLS : Mutual Transport Layer Security
+Cryptographic authentication mode in which both client and server present and verify X.509 certificates during the TLS
+handshake, enforcing zero-trust service-to-service identity inside microservices meshes.
+MVCC : Multi-Version Concurrency Control
+Database concurrency technique retaining timestamped versions of modified rows so snapshot readers observe a
+consistent historical view without blocking concurrent writers or taking read locks.
+NTP : Network Time Protocol
+Packet-exchange protocol synchronizing host system clocks against stratum time servers over commodity networks,
+typically bounded within 1 to 50 ms of UTC and vulnerable to backward step adjustments.
+NVMe : Non-Volatile Memory Express
+High-concurrency PCIe storage interface offering thousands of parallel submission and completion queues directly
+attached to flash controllers, delivering sub-100-microsecond random access and millions of IOPS.
+OLAP : Online Analytical Processing
+Columnar query workload optimized for scanning, filtering, and aggregating millions of historical rows (such as
+ClickHouse, Pinot, or Scuba) rather than single-row transactional updates.
+OLTP : Online Transactional Processing
+Row-oriented database workload serving high volumes of short, indexed, ACID point reads and writes (such as payments,
+bookings, and metadata commits) with strict millisecond latency targets.
+OT : Operational Transformation
+Collaborative editing algorithm that rewrites incoming positional operations against concurrent edits already applied on a
+canonical server timeline so all editors converge to identical document text.
+
+Distributed Systems from the Ground Up Chapter Glossary of Distributed Systems Terms
+OUCH : Low-Latency Order Entry Protocol
+Minimalist fixed-width binary TCP protocol used on electronic stock exchanges to submit, replace, and cancel orders with
+deterministic microsecond parsing overhead and zero variable-length text tags.
+Outbox : Transactional Outbox Pattern
+Reliability pattern writing domain state changes and outbound event records in the same local ACID database
+transaction, allowing an asynchronous relay or CDC tailer to publish events to Kafka with at-least-once certainty.
+P99 : 99th Percentile Tail Latency
+Latency threshold below which 99%of observed requests complete. In fan-out architectures querying 50 backend shards
+in parallel, a 1%per-shard slowdown affects nearly 40%of end-user requests, making P99 more informative than mean
+latency.
+PACELC : Partition-Availability-Consistency / Else-Latency-Consistency
+Extension of CAP stating that during a network partition ( P ) a system trades off availability ( A ) versus consistency ( C ),
+and even during normal operation ( E ) it still trades off low latency ( L ) versus strong consistency ( C ).
+Paxos : Fault-Tolerant Consensus Protocol
+Foundational distributed consensus family guaranteeing safety (a single agreed value per slot) across asynchronous
+networks with crash failures as long as a strict majority quorum ( f + 1 of 2f + 1 ) remains reachable.
+PCI-DSS : Payment Card Industry Data Security Standard
+Compliance and security framework mandating encryption, network isolation, strict access controls, and immutable audit
+logging for any system storing, processing, or transmitting payment cardholder data.
+PoP : Point of Presence
+Regional edge facility hosting CDN caches, Anycast routers, and TLS termination proxies close to end-user ISPs to cut
+round-trip latency and absorb volumetric traffic before it reaches core datacenters.
+Protobuf : Protocol Buffers
+Compact, schema-driven binary serialization format using numeric field tags and varint encoding, enabling backward-
+compatible API evolution and fast zero-allocation parsing in high-throughput RPC pipelines.
+PSP : Payment Service Provider
+External financial gateway (such as Stripe or Adyen) connecting merchant payment services to card networks and
+acquiring banks, introducing asynchronous settlement webhooks and external timeout failure modes.
+// Atomic SQL transaction writes both ledger row and outbox event
+tx.execute("INSERT INTO payments (id, cents) VALUES ($1, $2)", &[&id, &cents])?;
+tx.execute("INSERT INTO outbox (event_id, payload) VALUES ($1, $2)", &[&ev_id, &blob])?;
+tx.commit()?;
+
+Distributed Systems from the Ground Up Chapter Glossary of Distributed Systems Terms
+PTP : Precision Time Protocol
+IEEE 1588 hardware-timestamped clock synchronization protocol achieving sub-microsecond accuracy across datacenter
+racks, essential for financial exchange telemetry and tight distributed commit ordering.
+QUIC : Quick UDP Internet Connections
+Encrypted, multiplexed transport protocol built over UDP with connection migration (surviving Wi-Fi to cellular handoffs),
+integrated TLS 1.3 handshakes, and independent per-stream loss recovery.
+Quorum : Majority Intersection Set
+Subset of replicas satisfying W + R > N (and 2W > N for leader election) so every read quorum intersects the latest write
+quorum on at least one up-to-date node, tolerating up to floor((N - 1) / 2) node failures.
+RAFT : Understandable Replicated State Machine Consensus
+Leader-based consensus protocol decomposing replication into leader election (with monotonic terms), log replication,
+and safety invariants so a cluster of 2f + 1 nodes executes an identical deterministic command log despite f crashes.
+RAID : Redundant Array of Independent Disks
+Local disk striping and mirroring/parity organization improving single-host I/O bandwidth or tolerating individual drive
+failures, though distributed cloud systems increasingly prefer cross-host replication or erasure coding.
+Read-Your-Writes : Session Consistency Guarantee
+Guarantee ensuring that once a client commits a write, subsequent reads within that same session observe the written
+value (or a newer one), implemented by pinning post-write reads to the leader or tracking a session commit watermark.
+Replication Lag : Primary-to-Follower Delay
+Elapsed time or log-offset distance between a write committing on the primary node and becoming visible on an
+asynchronous read replica, governing stale-read risk and failover RPO exposure.
+RPO : Recovery Point Objective
+Maximum acceptable age of data lost during a catastrophic failure, measured in time or transactions (for example, RPO =
+0 demands synchronous quorum durability before acknowledging writes).
+RTO : Recovery Time Objective
+Maximum acceptable duration of service unavailability during failover or disaster recovery, bounded by failure-detection
+timeouts, leader election latency, and standby state-replay time.
+struct AppendEntriesReq {
+term: u64,
+leader_id: u32,
+prev_log_index: u64,
+prev_log_term: u64,
+leader_commit: u64,
+}
+
+Distributed Systems from the Ground Up Chapter Glossary of Distributed Systems Terms
+RTT : Round-Trip Time
+Elapsed network transit time for a packet to travel from sender to receiver and return, establishing the physical lower
+bound on synchronous consensus commits, TCP/TLS handshakes, and cross-region RPCs.
+SAGA : Long-Running Compensating Transaction Pattern
+Coordination pattern replacing distributed 2PC locks with a sequence of local ACID transactions where each step
+publishes an event or invokes the next service, and any failure triggers explicit compensating actions in reverse order.
+SBE : Simple Binary Encoding
+Zero-copy, fixed-offset binary wire format standardized by the FIX Trading Community so financial matching engines
+encode and decode market orders directly from network ring buffers without heap allocation.
+Sharding : Horizontal Data Partitioning
+Splitting a dataset across independent storage nodes by hash, key range, or geographic cell so write throughput, RAM
+footprint, and blast radius scale horizontally beyond a single machine.
+SimHash : Locality-Sensitive Document Fingerprint
+64-bit weighted feature hash in which near-duplicate web pages differ in only a few bits (small Hamming distance),
+allowing web crawlers to detect mirrors and template copies in O(1) lookup tables.
+SLA : Service Level Agreement
+Legally or contractually binding reliability commitment to external customers specifying uptime or latency thresholds
+alongside financial credit penalties when breached.
+SLI : Service Level Indicator
+Quantitative runtime metric measuring user-facing service health, such as the ratio of successful HTTP requests
+completing under 100 ms over a rolling 5-minute window.
+SLO : Service Level Objective
+Internal engineering reliability target over an SLI (for example, 99.95%availability over 30 days), defining an explicit error
+budget that balances feature velocity against operational stability.
+Split-Brain : Dual-Leader Partition Hazard
+Failure state in which a network partition causes two isolated subsets of nodes to believe they each hold exclusive
+leadership and accept conflicting writes simultaneously, prevented by strict majority quorums and fencing tokens.
+SQL : Structured Query Language
+Declarative relational query language backed by B-tree/MVCC engines providing ACID transactions, secondary indexes,
+and schema constraints for metadata, ledgers, and booking inventories.
+
+Distributed Systems from the Ground Up Chapter Glossary of Distributed Systems Terms
+SSD : Solid-State Drive
+Flash-based non-volatile storage device delivering orders-of-magnitude lower random read/write latency than spinning
+disks, managed internally by a Flash Translation Layer that performs wear leveling and garbage collection.
+SSE : Server-Sent Events
+Unidirectional HTTP streaming protocol pushing UTF-8 event frames from server to browser over a persistent connection
+with automatic reconnection and Last-Event-ID resume semantics.
+SSTable : Sorted String Table
+Immutable, key-sorted on-disk file produced when an LSM MemTable flushes to storage, paired with sparse index blocks
+and Bloom filters to serve point lookups and range scans sequentially.
+Tail Latency : High-Percentile Response Delay
+Slowest 1%to 0.1%of requests (P99/P99.9) caused by garbage collection pauses, queue buildup, disk compaction, or
+packet retransmissions; tail latency compounds multiplicatively across microservice fan-outs.
+TCP : Transmission Control Protocol
+Connection-oriented, byte-stream transport protocol providing reliable ordered delivery, sliding-window flow control, and
+congestion control at the cost of handshake RTT and head-of-line blocking under packet loss.
+TLS : Transport Layer Security
+Cryptographic transport protocol (currently TLS 1.3) providing confidentiality, integrity, and server/client authentication
+over TCP or QUIC with forward secrecy and 1-RTT connection establishment.
+Tombstone : Logical Deletion Marker
+Special marker record written instead of immediately erasing bytes in LSM storage engines, distributed sync logs, and
+Sequence CRDTs so deletions propagate reliably to offline replicas before epoch-gated garbage collection.
+TrueTime : Bounded-Uncertainty Distributed Clock API
+Google Spanner clock service backed by GPS receivers and atomic clocks that exposes an explicit uncertainty interval
+[earliest, latest] ( ~1 to 7 ms ), enabling external consistency by waiting out the uncertainty bound before commit
+( commit-wait ).
+TSDB : Time-Series Database
+Storage engine optimized for append-heavy timestamped metric streams, combining inverted label indexes with delta-of-
+delta timestamp and XOR floating-point compression for high-ratio telemetry retention.
+TTL : Time To Live
+Expiration duration attached to cache entries, DNS records, distributed leases, or storage objects so stale state is
+automatically invalidated and bounded without manual cleanup.
+
+Distributed Systems from the Ground Up Chapter Glossary of Distributed Systems Terms
+UDP : User Datagram Protocol
+Minimal connectionless datagram transport adding only port multiplexing and checksums over IP, serving as the substrate
+for QUIC, DNS, VoIP, and multicast exchange market-data feeds (MoldUDP64).
+Vector Clock : Partial-Order Causality Tracker
+Array of logical counters indexed by replica ID that captures exact causal happens-before relationships and detects
+concurrent conflicting writes when neither vector dominates the other.
+VNode : Virtual Node
+Logical shard token placed at multiple positions on a consistent-hashing ring per physical server, smoothing key
+distribution variance and allowing heterogeneous hardware capacities to take proportional load.
+WAL : Write-Ahead Log
+Append-only sequential disk log recording every state mutation before modifying in-memory indexes or data pages,
+guaranteeing crash atomicity and durability via ordered fsync replay on restart.
+WARC : Web ARChive Format
+ISO 28500 container format concatenating raw HTTP request/response headers, payloads, and crawl metadata into large
+compressed archive segments for web crawlers such as Common Crawl.
+Watermark : Event-Time Progress Frontier
+Monotonic timestamp W(t) propagated through a streaming dataflow asserting that the engine expects no further non-
+late events with event time earlier than W(t) , triggering window emission and bounding state retention.
+WebSocket : Full-Duplex Persistent Framing Protocol
+Stateful bidirectional messaging protocol upgraded from HTTP/1.1 over a single long-lived TCP connection, eliminating
+polling overhead for real-time chat, collaborative editing, and live ticker feeds.
+Zero-Copy : Direct Kernel-to-NIC Data Transfer
+I/O technique ( sendfile , splice , or kernel-bypass ring buffers) transferring bytes directly between page cache or
+preallocated buffers and network hardware without redundant user-space copies.
+fn happens_before(a: &[u64], b: &[u64]) -> bool {
+let all_le = a.iter().zip(b).all(|(x, y)| x <= y);
+let any_lt = a.iter().zip(b).any(|(x, y)| x < y);
+all_le && any_lt
+}
+// Append length-prefixed framed record and sync before acknowledging client
+wal_file.write_all(&frame)?;
+wal_file.sync_data()?;
+
+B A C K M ATTE R
+Subject Index
+A
+ACID transactions, 354, 357, 370, 464–466, 468, 470,
+473–474, 624, 626
+Ad-click aggregation, 20–21, 388, 602–608, 615–616
+Adaptive bitrate (ABR), 12, 433–435, 438–443, 617, 619
+AIMD congestion control, 281, 294–296
+Allowed lateness, 21, 602, 608, 610–611, 616
+AppendEntries RPC, 34, 37–38, 100, 108, 156, 160, 173,
+176, 342
+Asynchronous barrier snapshots, 21, 602, 607, 611–612,
+614–616
+Atomic swap / rename, 52, 426, 516
+Availability zones (AZ), 23–24, 29, 99, 156, 286, 304–305,
+320, 349, 562, 617
+B
+Backpressure, 262, 278, 347, 399, 545, 612, 614, 617–
+618
+Base-62 encoding, 10, 387–391, 393–397, 400–401
+Bit-rot scrubbing, 11, 16, 418–421, 423–424, 426–427,
+429–430, 432, 520
+Bloom filter, 10, 17, 25, 35, 315, 326, 328, 387, 390,
+393, 618, 627
+BOLA / BBA bitrate control, 433, 442–443, 445
+C
+Cache stampede, 6, 315–316, 325, 327, 329, 340, 367,
+369, 380, 399, 443
+Cache-aside pattern, 6, 315–316, 320–321, 324, 327–329
+CAP / PACELC theorem, 25, 31, 624
+Cardinality explosion, 18, 548, 552
+Causal broadcast, 19, 448, 571, 580–581
+CDN Origin Shield, 401, 434, 438–439, 442–443, 445–446
+Circuit breaker, 9, 283, 286, 294–295, 320, 326, 373,
+378–379, 593, 619
+Clock drift and leap seconds, 5, 32, 300, 305, 307–309,
+312, 338, 343
+CMAF (HLS and DASH), 12, 433, 435–437, 439–446
+CoDel load shedding, 281, 294–296, 298
+Commit index, 99–100, 335
+Compaction, 18–19, 25, 35–36, 39, 52, 73, 135, 209,
+623, 627
+Compare-and-Swap (CAS), 22–26, 29–32, 34, 569, 618
+Conflict-free Replicated Data Types (CRDT), 19, 293, 556,
+571–575, 577–578, 619, 627
+Consistent hashing, 1, 6, 22, 32–33, 39, 247, 255, 263,
+315, 577, 619
+Content-defined chunking (CDC), 18, 554–557, 561–564,
+566–569, 619
+Control plane vs. data plane, 1, 4–12, 592, 607
+Cooperative sticky rebalance, 7, 350–352, 355
+CRC32C checksums, 35, 40, 42–43, 52, 347–348, 420–
+422, 429, 431
+Cursor pagination, 10, 403–404, 412–413, 419, 531
+D
+Dead-letter queue (DLQ), 344, 354–361, 364, 443, 609
+Delta-of-delta compression, 17, 539, 546–547, 552
+Deterministic matching engine, 587–596, 600–601
+Double-entry ledger, 13, 389, 463–464, 471–477, 589, 605
+E
+Election timeout, 160, 163, 168, 174, 180, 192–193, 208,
+216, 243–245
+Erasure coding, 11, 418, 420, 424, 428–430, 432, 562,
+568, 620, 625
+Error budget, 24, 208, 549
+Event-time watermarks, 7, 21, 33, 99, 103–104, 106, 109,
+111, 123, 625, 628
+Eventual consistency, 22, 31, 283, 317, 402, 405, 450,
+453, 497, 511, 619–620
+Exponential backoff with jitter, 9, 26, 37–38, 156, 284,
+297, 315, 326, 328, 596, 615
+Exponential frequency decay, 16, 511, 517–519
+F
+Failure domains, 1, 4–9, 13, 18–19, 607, 617
+Fencing tokens, 7, 330–333, 335–339, 620, 626
+FIX / SBE binary protocols, 20, 583, 587–593, 597, 624,
+626
+Flapping / hysteresis alerts, 18, 442, 458, 539, 549, 551–
+552
+fsync / fdatasync durability, 2, 4, 24–25, 29–30, 32, 34–
+36, 621, 628
+G
+GCRA (Generic Cell Rate Algorithm), 4, 281, 283, 286–288,
+291–293, 296–298, 398, 620
+Geohash boundary distortion, 15, 495, 502, 508
+Gorilla time-series compression, 17, 539, 542, 544–553
+Group commit, 4, 25, 32, 35, 37, 48, 73, 110, 135,
+209, 280, 621
+H
+H3 hexagonal spatial index, 15, 495, 498, 501–504, 506–
+509, 621
+Hot-account sharding, 13, 463, 465–466, 471–473, 476
+
+Distributed Systems from the Ground Up Index
+Hot-key mitigation, 1, 4, 22, 33, 39, 281–284, 286, 615–
+616
+Hybrid fan-out (push vs. pull), 10, 403–404, 406, 410–412,
+415–417
+Hybrid Logical Clock (HLC), 299, 309, 312, 621
+HyperLogLog, 21, 513, 516, 520, 602, 612, 616, 621
+I
+Idempotency keys, 8, 13, 20, 303, 333, 340, 354, 359,
+361–362, 591, 622
+In-Sync Replicas (ISR), 7, 157, 344, 349–350, 355, 357,
+608
+Inverted label index, 18, 542, 548–549
+J
+Joint consensus reconfiguration, 35
+K
+K-anonymity privacy gate, 513, 523–524
+L
+Leader election, 3, 24, 27, 30, 36, 73, 100–101, 121,
+135, 554, 625
+Lease-based claiming, 2, 5–6, 8, 14, 35, 99, 118, 126,
+244, 597, 620
+Limit order book (LOB), 20, 587–589, 594, 596–600, 622
+Linearizability, 1, 22, 24, 31–32, 34, 36–39, 618, 622
+LMAX Disruptor ring buffer, 20, 587, 590, 593, 595–596,
+598–601
+Log Matching Property, 3, 159, 172–174, 179, 191, 245
+Long polling vs. WebSockets, 13, 19, 448–454, 458, 585,
+628
+LRU and W-TinyLFU eviction, 6, 315–317, 320–323, 326–
+327, 622–623
+M
+Mechanical sympathy, 20, 587, 595–596, 598, 600
+MemTable, 35, 37–38, 40, 43, 52, 97, 100, 278–279,
+623, 627
+Mercator politeness frontier, 17, 525, 531–532, 536–538
+Merkle tree diffing, 18, 475, 554, 561–564, 567–570, 584,
+623
+Monotonic term fencing, 22, 99, 159–160, 164
+Multi-Raft sharding, 22, 24, 29, 32, 36–38, 244
+Multipart atomic upload, 11, 418–419, 422–423, 428–430,
+435, 438–439
+N
+NOT_LEADER redirection, 30, 201–202, 236–237, 250
+O
+Operational Transformation (OT), 19, 556, 571, 578–579,
+584–585, 623
+P
+PCI-DSS cardholder isolation, 13–14, 463–465, 468, 475–
+477, 481, 619, 624
+Prefix trie (top-K), 16, 286, 511–513, 515–523
+Price-time priority (FIFO), 20, 587, 589, 594, 598, 600
+Priority lane isolation, 9, 364, 373, 379–380, 383–384
+Probabilistic early expiration (XFetch), 315, 317, 325, 328–
+329
+Q
+Quorum intersection, 1–3, 22, 24, 29–31, 34–35, 624–625
+Quota leasing, 4, 281, 283–284, 286–287, 293, 295–296
+R
+Raft consensus, 3, 22–24, 26, 29, 31–34, 622, 625
+ReadIndex linearizable reads, 1, 22, 24, 31, 34–38, 127,
+135, 244, 340
+Reconciliation pipeline (T+0..T+2), 14, 18, 176, 389, 463–
+464, 469, 474–476, 615–616
+Redlock critique, 7, 330, 336, 338–339, 342–343
+Reed-Solomon RS(6, 3), 11, 418–419, 424–426, 430–432,
+557, 562, 620
+Request coalescing (Singleflight), 286, 315–317, 320–321,
+325–326, 328–329, 486, 491
+robots.txt crawl delay, 17, 525–527, 530–531, 533, 535,
+537–538
+S
+Saga compensation, 14, 463, 473, 479, 482, 485–486,
+488–491, 493–494, 626
+Seat hold state machine, 14, 480–481, 483–485, 492, 494
+Sequence CRDT (RGA / YATA / Fugue), 571, 580–582, 584–
+586
+Service Level Objectives (SLOs), 1, 4–12, 614, 626
+SimHash near-duplicate detection, 17, 525–527, 530–531,
+534–538, 626
+Sliding window rate limiting, 283, 287, 289, 296, 519, 569
+Snowflake 64-bit IDs, 5, 299, 304–308, 310–312, 409, 459
+Spider-trap guards, 17, 525, 527, 534–536, 538
+Split-brain prevention, 1, 34, 107–108, 164, 244, 310–311,
+332, 335, 583, 626
+State machine replication, 596, 601
+Surge pricing, 15, 495, 497, 502, 506, 508
+T
+Tail latency (p99), 1, 35, 37–39, 96–97, 156, 243, 255,
+624, 627
+Timing wheels, 8, 359, 361, 365, 369, 371–372
+Token bucket, 283, 287–288, 290–291, 294, 296, 298
+Tombstones and garbage collection, 18–19, 24, 43, 52,
+319, 326, 398, 407, 409, 586, 627
+Torn-tail truncation, 2, 40, 49, 51–52, 76
+
+Distributed Systems from the Ground Up Index
+Transactional outbox, 7–8, 14, 344, 352, 354, 357–358,
+375, 409, 562, 624
+Transcoding DAG, 12, 359, 362–363, 405, 433–437, 446,
+450
+Two-phase commit, 279, 464, 484, 559, 617
+V
+Virtual nodes (vnodes), 1, 6, 22, 32–33, 37, 39, 246,
+249, 255, 619, 628
+Virtual waiting room, 14, 479–482, 485–487, 491, 493–494
+W
+Write-Ahead Log (WAL), 2–3, 18, 24–27, 29–30, 34, 623,
+628
+Z
+Zero-copy sendfile, 7, 344, 346, 349–350, 355, 357–358,
+628
+
