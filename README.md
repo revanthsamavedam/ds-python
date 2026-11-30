@@ -2,7 +2,7 @@
 
 A chapter-by-chapter Python rebuild of **_Distributed Systems from the Ground Up_** by Arpan Pathak (first edition, 2026; 653 pages, 28 chapters, 6 parts). The book's implementations are in Rust; this repo translates every system to Python, standard library only, with tests and a runnable demo per part.
 
-Text quoted on the companion site is verbatim from the book (CC BY 4.0, with attribution). The Python code here is an original translation.
+The companion site explains the book's ideas in plain words, in detail; nothing is quoted from the book. The Python code here is an original translation.
 
 ## Layout
 
@@ -30,7 +30,7 @@ Python 3.12, no dependencies for the code itself. Pytest is only needed to run t
 
 ## Companion site
 
-`~/workspace/distributed-systems-website/` — `build.py` regenerates the static site from `content/chNN.html` (one fragment per chapter: plain-words intro, animated diagram, verbatim book passages, Python project, try-it, checks) and `deploy.py` deploys it to Vercel.
+`~/workspace/distributed-systems-website/` — `build.py` regenerates the static site from `content/chNN.html` (one fragment per chapter: plain-words intro, animated diagram, detailed plain-words explanation, Python project, try-it, checks) and `deploy.py` deploys it to Vercel.
 
 ## Honest limits
 
