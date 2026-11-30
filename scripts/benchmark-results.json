@@ -1,0 +1,46 @@
+{
+  "machine": {
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "cpus": 4
+  },
+  "timestamp": "2026-11-30T00:35:30Z",
+  "notes": "WAL and Raft data dirs are under the repo root (real disk). /tmp on this machine is tmpfs, where fsync is free, so numbers measured there would be lies.",
+  "measurements": {
+    "kv_put": {
+      "ops_per_sec": 317021,
+      "p50_ms": 0.002,
+      "p95_ms": 0.002,
+      "ops": 320000,
+      "seconds": 1.009
+    },
+    "kv_get": {
+      "ops_per_sec": 1575861,
+      "p50_ms": 0.0,
+      "p95_ms": 0.001,
+      "ops": 1580000,
+      "seconds": 1.003
+    },
+    "wal_append_no_sync": {
+      "ops_per_sec": 129110,
+      "ops": 130000,
+      "seconds": 1.007
+    },
+    "wal_append_sync": {
+      "ops_per_sec": 46,
+      "ops": 200,
+      "seconds": 4.342
+    },
+    "raft": {
+      "time_to_first_leader_s": 0.779,
+      "propose_ops_per_sec": 31,
+      "propose_ops": 200,
+      "propose_seconds": 6.403,
+      "read_ops_per_sec": 964,
+      "read_p50_ms": 0.978,
+      "read_p95_ms": 1.745,
+      "read_ops": 200,
+      "note": "propose returns after the leader appends locally; commit and replication finish in the background, so propose ops/s is not commit ops/s"
+    }
+  }
+}

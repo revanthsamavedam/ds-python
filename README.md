@@ -15,12 +15,12 @@ The companion site explains the book's ideas in plain words, in detail; nothing 
 | V — Search, Indexing, and Observability | 22–24 | `dsys/part5_autocomplete.py`, `part5_crawler.py`, `part5_metrics.py` | 19 |
 | VI — Collaboration and Low-Latency Streaming | 25–28 | `dsys/part6_filesync.py`, `part6_collab.py`, `part6_exchange.py`, `part6_clicks.py` | 30 |
 
-Total: **157 tests, all passing.**
+Total: **177 tests, all passing.**
 
 ## Run it
 
 ```bash
-python3 -m pytest tests/ -q          # 157 passed
+python3 -m pytest tests/ -q          # 177 passed
 python3 run_all.py                    # all 6 part demos + tests
 python3 -m dsys.part1_demo            # 3-node replicated KV: write, kill leader, elect, read
 python3 -m dsys.part4_demo            # charge once on retry, book a seat, dispatch a ride
@@ -32,6 +32,25 @@ Python 3.12, no dependencies for the code itself. Pytest is only needed to run t
 
 `~/workspace/distributed-systems-website/` — `build.py` regenerates the static site from `content/chNN.html` (one fragment per chapter: plain-words intro, animated diagram, detailed plain-words explanation, Python project, try-it, checks) and `deploy.py` deploys it to Vercel.
 
+## Almost real
+
+Chapter 4 Raft also runs as a real cluster: three separate processes
+over real HTTP (`dsys/part1_raft_net.py`, `dsys/raft_node.py`), with a
+bearer token checked on every request and optional TLS from
+openssl-generated certificates (`dsys/transport.py`).
+
+```bash
+python3 scripts/run_raft_cluster.py   # elect, write 5, SIGKILL leader,
+                                      # elect again, write 3, restart, read 8
+python3 scripts/benchmark.py          # real numbers -> scripts/benchmark-results.json
+```
+
+Measured on this dev VM, 4 cores: first leader ~0.8s, new leader after
+kill ~0.4s, catch-up ~0.8s; writes through the leader ~32/s (each waits
+for a ~21ms disk fsync), reads ~900/s, p50 ~1.0ms, p95 ~1.8ms.
+Measurements, not guarantees. The other 24 chapters are still
+single-process models.
+
 ## Honest limits
 
-Learning models, not production systems. Single process, no real network, no TLS, no auth, simplified failure handling. Raft is a pure state machine driven by ticks. Where Python's stdlib differs from the book's Rust crates, the code says so: the WAL uses IEEE CRC-32 (`zlib.crc32`) instead of CRC-32C, and the hash ring uses SHA-256 truncated to 64 bits.
+Learning models, not production systems. Everything except the Chapter 4 Raft cluster runs in one process, with no real network, no TLS, no auth, and simplified failure handling. The Raft cluster is real processes over HTTP, but on one machine only, with self-signed certificates, and it has survived a kill and restart, not a real network split. Where Python's stdlib differs from the book's Rust crates, the code says so: the WAL uses IEEE CRC-32 (`zlib.crc32`) instead of CRC-32C, and the hash ring uses SHA-256 truncated to 64 bits.
